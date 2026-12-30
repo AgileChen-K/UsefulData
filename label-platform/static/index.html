@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GenShield 数据管理平台</title>
+  <link rel="stylesheet" href="/static/style.css?v=62" />
+  <link rel="stylesheet" href="/static/dataset.css?v=6" />
+</head>
+<body>
+  <aside>
+    <div class="brand">
+      <div class="mark">GS</div>
+      <div>
+        <strong>GenShield</strong>
+        <span>数据清洗与标注</span>
+      </div>
+    </div>
+    <nav>
+      <button data-section="overview">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="5" height="5" rx="1.2"/><rect x="9" y="2" width="5" height="5" rx="1.2"/><rect x="2" y="9" width="5" height="5" rx="1.2"/><rect x="9" y="9" width="5" height="5" rx="1.2"/></svg>
+        总览
+      </button>
+      <button data-section="datasets">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="8" cy="4" rx="5" ry="2"/><path d="M3 4v8c0 1.1 2.2 2 5 2s5-.9 5-2V4"/><path d="M3 8c0 1.1 2.2 2 5 2s5-.9 5-2"/></svg>
+        数据集
+      </button>
+      <button data-section="tasks">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m2.5 4.2 1 1 1.8-2M2.5 10.8l1 1 1.8-2M8 4.5h5.5M8 11h5.5"/></svg>
+        任务
+      </button>
+      <button data-section="samples">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="3" width="11" height="10" rx="1.6"/><path d="M5 6.5h6M5 9.5h4"/></svg>
+        样本库
+      </button>
+      <button data-section="eval">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12.5V8.5M6.5 12.5V5M10 12.5V7M13.5 12.5V3.5"/></svg>
+        评估
+      </button>
+      <button data-section="settings">
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 5h6M12 5h1.5M2.5 11H4M7.5 11h6"/><circle cx="10.2" cy="5" r="1.7"/><circle cx="5.8" cy="11" r="1.7"/></svg>
+        设置
+      </button>
+    </nav>
+    <div class="aside-foot" id="server-address"></div>
+  </aside>
+  <div class="workspace">
+    <div class="page-progress" id="page-progress" hidden></div>
+    <header class="topbar">
+      <div>
+        <div class="crumb" id="crumb" hidden></div>
+        <h1 id="page-title">总览</h1>
+      </div>
+      <div class="top-actions" id="top-actions"></div>
+    </header>
+    <main>
+      <div class="ds-tabs" id="section-tabs" aria-label="页面切换" hidden></div>
+      <section id="overview" class="page active"></section>
+      <section id="cleanData" class="page"></section>
+      <section id="cleanDataset" class="page"></section>
+      <section id="cleanJobs" class="page"></section>
+      <section id="cleanJob" class="page"></section>
+      <section id="cleanReview" class="page"></section>
+      <section id="genPrompts" class="page"></section>
+      <section id="jobs" class="page"></section>
+      <section id="eval" class="page"></section>
+      <section id="samples" class="page"></section>
+      <section id="prompts" class="page"></section>
+      <section id="labels" class="page"></section>
+      <section id="models" class="page"></section>
+    </main>
+  </div>
+  <div id="toast" hidden></div>
+  <div id="overlay" hidden>
+    <div class="overlay-card">
+      <div id="overlay-text">处理中</div>
+      <div class="progress overlay-progress"><span id="overlay-bar"></span></div>
+      <div id="overlay-meta"></div>
+    </div>
+  </div>
+  <div id="drawer-backdrop" hidden></div>
+  <aside id="drawer" hidden>
+    <div class="drawer-head">
+      <strong id="drawer-title">详情</strong>
+      <button class="icon-btn" id="drawer-close">关闭</button>
+    </div>
+    <div id="drawer-body"></div>
+  </aside>
+  <dialog id="import-dialog" aria-labelledby="import-title">
+    <h3 id="import-title">导入数据</h3>
+    <div class="dropzone" id="c-drop" role="button" tabindex="0">
+      <strong id="c-drop-name">拖入文件，或点击选择</strong>
+      <div class="muted">支持 CSV、JSON、JSONL、XLSX。必填 dimension，以及 prompt / response 列。</div>
+      <input id="c-file" type="file" accept=".csv,.json,.jsonl,.xlsx,.xls">
+    </div>
+    <div class="form-grid">
+      <label>数据集名称<input id="c-name" placeholder="可留空，默认用文件名"></label>
+      <label>只导入维度<select id="c-dim"></select></label>
+    </div>
+    <details class="advanced">
+      <summary>从服务器本地路径导入</summary>
+      <label style="margin-top:12px">文件完整路径<input id="c-path" placeholder="没有选择文件时使用"></label>
+    </details>
+    <details class="advanced">
+      <summary>下载模板和格式说明</summary>
+      <div class="toolbar" style="margin-top:12px">
+        <a class="btn" href="/api/clean/templates/csv">CSV</a>
+        <a class="btn" href="/api/clean/templates/json">JSON</a>
+        <a class="btn" href="/api/clean/templates/jsonl">JSONL</a>
+        <a class="btn" href="/api/clean/templates/xlsx">XLSX</a>
+        <a class="btn" href="/api/clean/templates/readme">格式说明</a>
+      </div>
+    </details>
+    <p class="dialog-error" id="c-error" role="alert"></p>
+    <div class="modal-actions">
+      <button class="ghost" id="c-cancel">取消</button>
+      <button class="primary" id="c-import">导入并扫描</button>
+    </div>
+  </dialog>
+  <div id="modal" hidden>
+    <div class="modal-card">
+      <h3 id="modal-title">确认</h3>
+      <p id="modal-text"></p>
+      <div class="modal-actions">
+        <button class="ghost" id="modal-cancel">取消</button>
+        <button class="danger" id="modal-ok">确认</button>
+      </div>
+    </div>
+  </div>
+  <script src="/static/dataset.js?v=4"></script>
+  <script src="/static/gold.js?v=2"></script>
+  <script src="/static/app.js?v=105"></script>
+</body>
+</html>

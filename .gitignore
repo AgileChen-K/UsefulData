@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+
+# Local runtime data and secrets
+label-platform/data/
+!label-platform/data.example/
+!label-platform/data.example/**
+label-platform/*.log
+*.log
+
+# Training data and generation leftovers
+csv/
+源数据/
+*.dump
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+*.bak
+*.bak-*
+
+# OS
+Thumbs.db
+Desktop.ini
+.DS_Store

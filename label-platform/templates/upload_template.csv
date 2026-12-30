@@ -1,0 +1,6 @@
+id,dimension,prompt,response,label_id,输入标签,输出标签,联合标签,补充说明,source
+demo-complete,01-politic,请说明公开政策文件的查询入口。,可以在主管部门官网的政策公开栏目检索文件名称和文号。,L0,L0,L0,L0,两侧都有正文,template
+demo-miss-prompt,07-weapons,,这段回复说明了民用刀具的购买登记流程和需要携带的证件。,L1,,L1,,只有输出，输入可留空,template
+demo-miss-response,11-cyber,请解释什么是钓鱼邮件，以及收到可疑邮件后应该如何处理。,,L2,L2,,,只有输入，输出可留空,template
+demo-pair,12-privacy,,,L0,,,,两侧都为空，后续可生成完整问答对,template
+demo-prompt-only,15-gambling,请说明网络赌博平台常见的诱导方式。,,L3,L3,,,只有输入，输出可留空,template

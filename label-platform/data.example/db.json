@@ -1,0 +1,9 @@
+{
+  "host": "127.0.0.1",
+  "port": 5432,
+  "dbname": "label_platform",
+  "user": "label_app",
+  "password": "change-me",
+  "admin_user": "postgres",
+  "admin_password": "change-me"
+}
