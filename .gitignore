@@ -11,6 +11,7 @@ label-platform/*.log
 *.log
 
 # Training data and generation leftovers
+prompt-2026年12月15日/
 csv/
 源数据/
 *.dump
