@@ -1,0 +1,46 @@
+services:
+  db:
+    image: postgres:16
+    env_file: ./label-platform/data/postgres.env
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+  web:
+    image: usefuldata-web
+    build: ./label-platform
+    user: &app-user "${DEV_UID:-1000}:${DEV_GID:-1000}"
+    environment:
+      EXTERNAL_DATA_WORKER: "1"
+    depends_on:
+      db:
+        condition: service_healthy
+    volumes: &app-volumes
+      - ./label-platform:/app/label-platform:ro
+      - ./label-platform/data:/app/label-platform/data
+      - ./prompt:/app/prompt:ro
+    ports:
+      - "8765:8765"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/api/server-info',timeout=3)"]
+      interval: 10s
+      start_period: 20s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+  worker:
+    image: usefuldata-web
+    pull_policy: never
+    user: *app-user
+    command: ["python", "-Bu", "data_worker.py"]
+    volumes: *app-volumes
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+volumes:
+  pgdata:

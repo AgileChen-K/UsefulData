@@ -142,7 +142,7 @@ async function renderCleanDataset(seq) {
   let datasets, generationJobs, labelJobs;
   try {
     [datasets, generationJobs, labelJobs] = await Promise.all([
-      api("/api/clean/datasets"), api("/api/clean/jobs"), api("/api/jobs"),
+      api("/api/clean/datasets"), api("/api/clean/jobs?view=summary"), api("/api/jobs"),
     ]);
   } catch (err) {
     if (!currentRequest()) return;

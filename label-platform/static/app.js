@@ -2,7 +2,7 @@
 const SECTIONS = {
   overview: { home: "overview" },
   datasets: { home: "cleanData" },
-  tasks: { home: "cleanJobs", tabs: { cleanJobs: "生成任务", jobs: "打标任务" } },
+  tasks: { home: "cleanJobs", tabs: { cleanJobs: "生成任务", jobs: "打标任务", operations: "任务中心" } },
   samples: { home: "samples" },
   eval: { home: "eval" },
   settings: { home: "models", tabs: { models: "模型", genPrompts: "生成提示词", prompts: "维度提示词", labels: "默认标签" } },
@@ -15,6 +15,7 @@ const PAGE_META = {
   cleanJobs: ["任务", "tasks"],
   cleanJob: ["生成任务详情", "tasks"],
   jobs: ["任务", "tasks"],
+  operations: ["任务", "tasks"],
   samples: ["样本库", "samples"],
   eval: ["评估", "eval"],
   models: ["设置", "settings"],
@@ -94,6 +95,7 @@ const state = {
   jobsView: "work",
   cleanJobsView: "work",
   cleanJobCreating: false,
+  labelJobCreating: false,
   modelFormOpen: false,
   jobFilter: { status: "", changed: "", label: "", stage: "", q: "", queue: "", offset: 0 },
   evalJobId: null,
@@ -379,7 +381,7 @@ function allowedLabels(detail, dimension) {
   const labelSet = state.labelSets.find((entry) => entry.id === detail.job.label_set_id)
     || state.labelSets.find((entry) => entry.active)
     || state.labelSets[0];
-  const rules = labelSet ? JSON.parse(labelSet.rules_json) : {};
+  const rules = JSON.parse(detail.job.rules_snapshot_json || labelSet?.rules_json || "{}");
   return rules[dimension] || LABEL_CHOICES;
 }
 
@@ -537,15 +539,18 @@ async function renderQueuePanel() {
     limit: "20",
     offset: String(state.queueView.offset || 0),
   });
+  const panel = $("queue-panel");
   const data = await api(`/api/queues?${query}`);
+  if (panel !== $("queue-panel") || state.page !== "overview") return;
   if (!data.items.length && state.page === "overview") {
+    delete panel.dataset.expanded;
     $("queue-panel").hidden = true;
     $("queue-panel").innerHTML = "";
     return;
   }
   $("queue-panel").hidden = false;
   $("queue-panel").innerHTML = `
-    <h3>跨任务待处理</h3>
+    <div class="section-head"><h3>跨任务待处理</h3><button id="q-close" class="ghost">收起</button></div>
     <div class="muted">同一条样本只计一次。点一行进入对应任务复核。</div>
     ${data.items.length ? `
       <div class="table-wrap" style="margin-top:10px">
@@ -574,6 +579,7 @@ async function renderQueuePanel() {
   $("queue-panel").querySelectorAll("[data-open-job]").forEach((row) => row.onclick = () => {
     openJobQueue(row.dataset.openJob, row.dataset.queue || "");
   });
+  $("q-close").onclick = () => { delete panel.dataset.expanded; state.queueView.offset = 0; render(); };
   if ($("q-prev")) $("q-prev").onclick = () => { state.queueView.offset = Math.max(0, state.queueView.offset - 20); renderQueuePanel(); };
   if ($("q-next")) $("q-next").onclick = () => { state.queueView.offset += 20; renderQueuePanel(); };
 }
@@ -629,7 +635,7 @@ function overviewJobRow({ item, generation }) {
       <span class="ds-type">${generation ? "生成" : "标注"}</span>
       <div class="list-main">
         <b>${esc(item.name)}</b>
-        <span>${esc(item.dataset_name || "")} · ${dsNumber(item.done)} / ${dsNumber(item.total)}${failText(item.failed || item.fail_count)}${!generation && item.status === "done" ? ` · 一致率 ${item.same_rate || 0}%` : ""}</span>
+        <span>${esc(item.dataset_name || "")} · ${dsNumber(item.done)} / ${dsNumber(item.total)}${failText(item.failed || item.fail_count)}${!generation && item.status === "done" && item.same_rate != null ? ` · 一致率 ${item.same_rate || 0}%` : ""}</span>
         ${live ? `<div class="progress run"><span style="width:${item.total ? Math.round((item.done || 0) * 100 / item.total) : 0}%"></span></div>` : ""}
       </div>
       <div class="list-side">
@@ -642,8 +648,9 @@ function overviewJobRow({ item, generation }) {
     </div>`;
 }
 
+let nextOverviewPoll = 0;
 async function renderOverview(seq) {
-  const data = await api("/api/overview");
+  const data = await api("/api/overview?view=dashboard");
   if (seq !== renderSeq) return;
   const latest = data.latest_stats || {};
   const todos = overviewTodos(data);
@@ -653,7 +660,11 @@ async function renderOverview(seq) {
   const clearNames = todos.clear.map((item) => item.title).join("、");
   $("top-actions").innerHTML = `<button class="primary" id="o-import">导入数据</button>`;
   $("o-import").onclick = openImport;
+  const previousQueue = $("queue-panel");
   $("overview").innerHTML = `
+    ${data.snapshot_error ? '<div class="muted">统计刷新失败，正在重试</div>' : ""}
+    ${data.snapshot_pending ? '<div class="muted">正在汇总待办，任务进度可实时查看…</div>' : `
+    <div class="muted">待办统计更新于 ${data.snapshot_age || 0} 秒前${data.refreshing ? "，刷新中" : ""}</div>
     ${pending ? `
       <div class="group-title">需要处理</div>
       <div class="group">
@@ -674,7 +685,7 @@ async function renderOverview(seq) {
       <div class="group all-clear">
         <span class="ds-node" aria-hidden="true"><svg viewBox="0 0 16 16"><path d="m3.5 8 3 3 6-6"/></svg></span>
         <div><b>当前没有需要处理的事项</b><span>${clearNames}都已清零</span></div>
-      </div>`}
+      </div>`}`}
     <div class="metric-strip">
       ${metric("数据集", data.datasets || 0)}
       ${metric("样本", data.samples || 0)}
@@ -689,7 +700,21 @@ async function renderOverview(seq) {
       ${jobs.length ? `<div class="list">${jobs.map(overviewJobRow).join("")}</div>` : `<div class="empty">还没有生成或打标任务。</div>`}
     </div>
     <div class="panel" id="queue-panel" hidden></div>`;
-  renderQueuePanel();
+  nextOverviewPoll = Date.now() + (data.refreshing ? 2000 : jobs.some(({item}) => jobIsLive(item)) ? 5000 : 30000);
+  if (previousQueue?.dataset.expanded) {
+    $("queue-panel").replaceWith(previousQueue);
+  } else if (data.queues?.[state.queueView.queue || "review"]?.count) {
+    const panel = $("queue-panel");
+    panel.hidden = false;
+    panel.innerHTML = '<button class="ghost">查看跨任务待处理</button>';
+    panel.firstChild.onclick = async () => {
+      panel.dataset.expanded = "1";
+      panel.firstChild.disabled = true;
+      try { await renderQueuePanel(); }
+      catch (err) { delete panel.dataset.expanded; toast(err.message); }
+      finally { if (panel.firstChild) panel.firstChild.disabled = false; }
+    };
+  }
   $("overview").querySelectorAll("[data-job]").forEach((row) => row.onclick = (event) => {
     if (event.target.closest("button")) return;
     openJobQueue(row.dataset.job);
@@ -802,10 +827,14 @@ async function renderModels(seq) {
     } catch {
       return toast("额外请求字段不是合法 JSON");
     }
-    if (editing.id) {
-      await api(`/api/models/${editing.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
-    } else {
-      await api("/api/models", jsonBody(payload));
+    try {
+      if (editing.id) {
+        await api(`/api/models/${editing.id}`, { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+      } else {
+        await api("/api/models", jsonBody(payload));
+      }
+    } catch (error) {
+      return toast(error.message);
     }
     state.editingModel = null;
     state.modelFormOpen = false;
@@ -1023,8 +1052,12 @@ async function waitImport(importId) {
   }
 }
 
-function sampleQuery() {
-  const query = new URLSearchParams({ limit: "20", offset: String(state.sampleFilter.offset) });
+function sampleQuery(view = "page") {
+  const query = new URLSearchParams({ limit: "20", view });
+  if (view === "page") {
+    if (state.sampleFilter.before) query.set("before_id", state.sampleFilter.before);
+    if (state.sampleFilter.after) query.set("after_id", state.sampleFilter.after);
+  }
   if (state.sampleFilter.dataset) query.set("dataset_id", state.sampleFilter.dataset);
   if (state.sampleFilter.dimension) query.set("dimension", state.sampleFilter.dimension);
   if (state.sampleFilter.label) query.set("label", state.sampleFilter.label);
@@ -1033,11 +1066,69 @@ function sampleQuery() {
   return query;
 }
 
+function openDatasetCheck() {
+  const options = state.datasets.map(d => `<option value="${d.id}">${esc(d.name)} (#${d.id})</option>`).join("");
+  openDrawer("重叠与冲突检测", `
+    <label>训练集<select id="check-train">${options}</select></label>
+    <label>测试集<select id="check-test"><option value="">只检查训练集</option>${options}</select></label>
+    <p>合并连续空白后，按输入和完整问答分别检查跨集重叠。同维度、同阶段检查有效原标签与当前正文金标。每类最多展示 50 组样本 ID。</p>
+    <button id="check-run">开始检测</button><div id="check-report"></div>`);
+  if (state.sampleFilter.dataset) $("check-train").value = state.sampleFilter.dataset;
+  const run = $("check-run"), report = $("check-report");
+  run.onclick = async () => {
+    run.disabled = true;
+    report.textContent = "正在检测…";
+    const test = $("check-test").value, train = $("check-train").value;
+    $("check-test").disabled = $("check-train").disabled = true;
+    try {
+      const data = await api(`/api/samples/check?train=${$("check-train").value}&test=${test}`);
+      const {overlap, conflict} = data.totals;
+      report.innerHTML = `
+        ${test ? `<p>跨集重叠 · 输入 ${overlap.input || 0} 组，问答 ${overlap.qr || 0} 组</p>` : ""}
+        <p>标签冲突 · 输入 ${conflict.input || 0} 组，输出 ${conflict.output || 0} 组，问答 ${conflict.qr || 0} 组</p>
+        ${test ? `<a class="btn ghost" href="/api/samples/deduplicated?train=${train}&test=${test}">导出去重训练集</a>
+          <p class="muted">排除与测试集输入和输出均相同的样本，以及两侧全空样本。忽略连续空白差异，保留同输入不同回答的记录。</p>` : ""}
+        ${qualityReport(data.profile)}
+        ${data.examples.map(r => `<p>${r.kind === "overlap" ? "重叠" : "冲突"} · ${esc(r.stage)} ${esc(r.dimension)} · #${r.first_id} / #${r.second_id} ${esc((r.labels || []).join(" / "))}</p>`).join("")}`;
+    } catch (error) {
+      report.textContent = error.message;
+    } finally {
+      run.disabled = false;
+      if ($("check-test")) $("check-test").disabled = $("check-train").disabled = false;
+    }
+  };
+}
+
+let filteredCount;
+
+function updateSampleCount(seq, samples) {
+  const show = total => {
+    if (seq !== renderSeq || !$("sample-count")) return;
+    $("sample-count").textContent = total == null ? "总数暂不可用" : dsNumber(total) + " 条";
+    if ($("sample-pages") && total != null) {
+      $("sample-pages").textContent = " / " + dsNumber(Math.max(1, Math.ceil(total / 20)));
+    }
+  };
+  if (samples.total != null) return show(samples.total);
+  const url = "/api/samples?" + sampleQuery("count");
+  if (!filteredCount || filteredCount.url !== url || Date.now() >= filteredCount.expires) {
+    const request = api(url).then(data => data.total).catch(() => null);
+    filteredCount = { url, request, expires: Date.now() + 15000 };
+  }
+  filteredCount.request.then(show);
+}
+
 async function renderSamples(seq) {
-  await loadBase();
-  const samples = await api(`/api/samples?${sampleQuery()}`);
+  const [datasets, samples] = await Promise.all([api("/api/datasets"), api(`/api/samples?${sampleQuery()}`)]);
   if (seq !== renderSeq) return;
+  if (!samples.items.length && state.sampleFilter.offset > 0) {
+    Object.assign(state.sampleFilter, { offset: 0, before: null, after: null });
+    return renderSamples(seq);
+  }
+  state.datasets = datasets;
   $("top-actions").innerHTML = `
+    <button class="ghost" id="s-versions">样本版本</button>
+    <button class="ghost" id="s-check">重叠与冲突检测</button>
     <button class="ghost" id="s-manage">管理数据集</button>
     <a class="btn" href="/api/samples/export${state.sampleFilter.dataset ? `?dataset_id=${state.sampleFilter.dataset}` : ""}">${state.sampleFilter.dataset ? "导出所选数据集" : "导出全部样本"}</a>`;
   const { offset } = state.sampleFilter;
@@ -1062,7 +1153,7 @@ async function renderSamples(seq) {
         </label>
         <label>搜索<input id="s-q" type="search" value="${esc(state.sampleFilter.q)}" placeholder="编号或正文，按回车搜索"></label>
       </div>
-      <div class="section-head"><h3>样本 · ${dsNumber(samples.total)} 条</h3></div>
+      <div class="section-head"><h3>样本 · <span id="sample-count">正在统计…</span></h3></div>
       ${samples.items.length ? `
         <div class="table-wrap">
           <table>
@@ -1082,10 +1173,10 @@ async function renderSamples(seq) {
           </table>
         </div>
         <div class="pager">
-          <span class="muted">第 ${dsNumber(offset / 20 + 1)} / ${dsNumber(Math.max(1, Math.ceil(samples.total / 20)))} 页</span>
+          <span class="muted">第 ${dsNumber(offset / 20 + 1)}<span id="sample-pages"></span> 页</span>
           <div class="toolbar">
-            <button class="ghost" id="s-prev" ${offset <= 0 ? "disabled" : ""}>上一页</button>
-            <button class="ghost" id="s-next" ${offset + 20 >= samples.total ? "disabled" : ""}>下一页</button>
+            <button class="ghost" id="s-prev" ${!samples.has_previous ? "disabled" : ""}>上一页</button>
+            <button class="ghost" id="s-next" ${!samples.has_next ? "disabled" : ""}>下一页</button>
           </div>
         </div>` : `<div class="empty">没有符合条件的样本。</div>`}
     </div>`;
@@ -1101,9 +1192,20 @@ async function renderSamples(seq) {
     render();
   };
   ["s-dataset", "s-filter-dim", "s-label", "s-stale", "s-q"].forEach((id) => { $(id).onchange = applyFilter; });
+  $("s-versions").onclick = openVersions;
+  $("s-check").onclick = openDatasetCheck;
   $("s-manage").onclick = () => openDatasetManager().catch((err) => toast(err.message));
-  if ($("s-prev")) $("s-prev").onclick = () => { state.sampleFilter.offset = Math.max(0, state.sampleFilter.offset - 20); render(); };
-  if ($("s-next")) $("s-next").onclick = () => { state.sampleFilter.offset += 20; render(); };
+  updateSampleCount(seq, samples);
+  function movePage(back) {
+    Object.assign(state.sampleFilter, {
+      offset: Math.max(0, offset + (back ? -20 : 20)),
+      before: back ? null : samples.items.at(-1).id,
+      after: back ? samples.items[0].id : null,
+    });
+    render();
+  }
+  if ($("s-prev")) $("s-prev").onclick = () => movePage(true);
+  if ($("s-next")) $("s-next").onclick = () => movePage(false);
   $("samples").querySelectorAll("[data-sample]").forEach((row) => row.onclick = async () => {
     const item = await api(`/api/samples/${row.dataset.sample}`);
     openDrawer(item.sample_key || `样本 ${item.id}`, `
@@ -1113,7 +1215,11 @@ async function renderSamples(seq) {
       <div class="block">${esc(item.prompt || "无")}</div>
       <div class="side-head"><h3>输出</h3>${item.response_generated ? genSidePill(true, item.gen_model_name) : ""}</div>
       <div class="block">${esc(item.response || "无")}</div>
-      <div class="muted">来源：${esc(item.source || "无")}</div>`);
+      <h3>样本来源</h3>
+      <div>数据集 #${item.dataset_id} · 样本 #${item.id} · 正文 V${item.text_version}</div>
+      <div class="muted">${esc(item.source || "未填写来源")} · ${esc(item.created_at)}</div>
+      ${item.source_clean_record_id ? `<p>原始记录 #${item.source_clean_record_id}</p>` : ""}
+      ${item.gen_kind ? `<p>生成部分 ${esc(item.gen_kind)} · ${esc(item.gen_model_name || "未知模型")}</p>` : ""}`);
   });
 }
 
@@ -1128,12 +1234,14 @@ async function openDatasetManager() {
     ${datasets.map((item) => row(item, `导入于 ${item.created_at}`, `<button class="danger" data-del="${item.id}">删除</button>`)).join("") || `<p class="muted">还没有数据集。</p>`}
     ${deleted.length ? `
       <h3>已隐藏</h3>
-      <p class="muted">仍被历史任务引用，样本没有删除，可以恢复。</p>
+      <p class="muted">仍被历史任务或样本版本引用，样本没有删除，可以恢复。</p>
       ${deleted.map((item) => row(item, `隐藏于 ${item.deleted_at}`, `<button class="ghost" data-restore="${item.id}">恢复</button>`)).join("")}` : ""}
     <h3>备份</h3>
     <p class="muted">把整个数据库备份到服务器本地。</p>
     <button class="ghost" id="s-backup">备份数据库</button>`);
   const reload = async (text) => {
+    filteredCount = null;
+    Object.assign(state.sampleFilter, {offset:0, before:null, after:null});
     toast(text);
     render();
     await openDatasetManager();
@@ -1149,7 +1257,7 @@ async function openDatasetManager() {
     }
   };
   $("drawer-body").querySelectorAll("[data-del]").forEach((btn) => btn.onclick = run(btn, async () => {
-    if (!await confirmBox("删除数据集", "如果已有任务引用该数据集，只会隐藏数据集并保留样本和历史结果；没有关联任务时才会真正删除样本。")) return;
+    if (!await confirmBox("删除数据集", "有关联任务或样本版本时仅隐藏数据集，其余情况将永久删除样本。")) return;
     const result = await api(`/api/datasets/${btn.dataset.del}`, { method: "DELETE" });
     if (String(state.sampleFilter.dataset) === btn.dataset.del) state.sampleFilter.dataset = "";
     await reload(result.soft ? "数据集已隐藏，历史任务仍可复核" : "数据集已删除");
@@ -1252,7 +1360,7 @@ function paintJobSummary() {
     warn: blocked || (dataset && dataset.needs_review_confirm ? "这个数据集还没有通过审核，开始前会再次确认。" : ""),
   });
   $("j-start").textContent = sample ? "开始抽样试跑" : form.runMode === "stale" ? "开始打标" : "开始全量打标";
-  $("j-start").disabled = Boolean(blocked);
+  $("j-start").disabled = Boolean(blocked) || state.labelJobCreating;
 }
 
 function jobCreateHtml() {
@@ -1621,7 +1729,7 @@ function bindJobResults(detail) {
     const labelSet = state.labelSets.find((entry) => entry.id === detail.job.label_set_id)
       || state.labelSets.find((entry) => entry.active)
       || state.labelSets[0];
-    const rules = labelSet ? JSON.parse(labelSet.rules_json) : {};
+    const rules = JSON.parse(detail.job.rules_snapshot_json || labelSet?.rules_json || "{}");
     const allowed = rules[item.dimension] || LABEL_CHOICES;
     const selectHtml = (id, value, enabled) => `
       <select id="${id}" ${enabled ? "" : "disabled"}>
@@ -2132,8 +2240,11 @@ async function renderJobs(seq, local = false) {
       if (!await confirmBox("数据尚未审核", "上传的数据未经过审核，是否进行打标？")) return;
     }
     const dimension = state.jobForm.dimension;
-    if ($("j-start")) $("j-start").disabled = true;
-    setBusy("正在创建打标任务", 10, "正在准备样本范围，请稍候");
+    if (state.labelJobCreating) return;
+    state.labelJobCreating = true;
+    const startSeq = renderSeq;
+    $("j-start").disabled = true;
+    toast("正在准备打标范围，可切换页面，完成后可在任务中心查看");
     try {
     const result = await api("/api/jobs", jsonBody({
       name: (state.jobForm.name || "").trim() || "二次打标",
@@ -2153,6 +2264,7 @@ async function renderJobs(seq, local = false) {
       dimensions: dimension ? [dimension] : state.dimensions.map((item) => item.code),
       confirm_unreviewed: Boolean(selected && selected.needs_review_confirm),
     }));
+    if (renderSeq !== startSeq) return toast(`已创建打标任务 #${result.job_id}`);
     state.jobId = result.job_id;
     state.jobsView = "work";
     state.jobFilter.offset = 0;
@@ -2161,8 +2273,8 @@ async function renderJobs(seq, local = false) {
     } catch (err) {
       toast(err.message);
     } finally {
-      setBusy("");
-      if ($("j-start")) $("j-start").disabled = false;
+      state.labelJobCreating = false;
+      if ($("j-start") && state.page === "jobs" && state.jobsView === "create") render();
     }
   };
   $("jobs").querySelectorAll("[data-open]").forEach((row) => row.onclick = (event) => {
@@ -2257,7 +2369,7 @@ async function renderJobs(seq, local = false) {
     const labelSet = state.labelSets.find((entry) => entry.id === detail.job.label_set_id)
       || state.labelSets.find((entry) => entry.active)
       || state.labelSets[0];
-    const rules = labelSet ? JSON.parse(labelSet.rules_json) : {};
+    const rules = JSON.parse(detail.job.rules_snapshot_json || labelSet?.rules_json || "{}");
     const allowed = rules[item.dimension] || LABEL_CHOICES;
     const selectHtml = (id, value, enabled) => `
       <select id="${id}" ${enabled ? "" : "disabled"}>
@@ -2506,12 +2618,17 @@ async function renderEval(seq) {
         <label>任务 B<select id="e-right">${state.jobs.map((item) => `<option value="${item.id}" ${String(item.id) === String(state.compareRight) ? "selected" : ""}>${esc(item.name)} · ${item.id}</option>`).join("")}</select></label>
       </div>
       ${compare ? `
-        <div class="muted">可比 ${compare.compared} 条，一致 ${compare.same} 条，变化 ${compare.changed} 条，一致率 ${compare.same_rate}%</div>
+        <div class="muted">任务配置差异 · ${compare.config_changes.map(k => ({
+          prompt_snapshot_json: "提示词", rules_snapshot_json: "标签规则", model_ids_json: "模型选择",
+          temperature: "温度", max_tokens: "输出长度", enable_thinking: "思考开关", judge_mode: "裁判模式"
+        })[k]).join("、") || "未发现差异"}</div>
+        <div class="muted">可比 ${compare.compared} 条，一致 ${compare.same} 条，变化 ${compare.changed} 条，一致率 ${rateText(compare.same_rate, compare.compared)}，其中人工调整 ${compare.manual} 条</div>
+        <div class="muted">未纳入一致率的记录按以下顺序归类。仅 A 有 ${compare.left_only}，仅 B 有 ${compare.right_only}，正文版本不同 ${compare.version_changed}，维度不同 ${compare.dimension_changed}，单侧失败 ${compare.one_failed}，双侧失败 ${compare.both_failed}，其他无效结果 ${compare.invalid}。下表最多展示 500 条有效差异。</div>
         <div class="table-wrap" style="margin-top:10px">
           <table>
             <thead><tr><th>样本</th><th>阶段</th><th>任务 A</th><th>任务 B</th></tr></thead>
             <tbody>
-              ${compare.diffs.map((item) => `<tr><td>${item.sample_id}</td><td>${esc(item.stage)}</td><td>${labelPill(item.left_label)}</td><td>${labelPill(item.right_label)}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">两个任务没有标签差异</td></tr>`}
+              ${compare.diffs.map((item) => `<tr><td>${item.sample_id}</td><td>${esc(item.stage)}</td><td>${labelPill(item.left_label)}</td><td>${labelPill(item.right_label)}</td></tr>`).join("") || `<tr><td colspan="4" class="muted">没有可比的标签差异</td></tr>`}
             </tbody>
           </table>
         </div>` : `<div class="muted">请选择两个不同任务进行对比。</div>`}
@@ -2528,17 +2645,12 @@ function cleanStatusPill(status) {
 }
 
 async function waitCleanJob(jobId) {
+  toast("任务已提交，可在任务中心查看进度");
   while (true) {
     const status = await api(`/api/clean/import-status?id=${jobId}`);
-    const total = status.total || 0;
-    const processed = status.processed || 0;
-    const pct = total ? Math.min(100, Math.round(processed * 100 / total)) : 0;
-    const phaseText = { import: "正在导入", scan: "正在扫描", audit: "正在质检", sync: "正在同步样本", pass: "正在一键通过", publish: "正在发布到样本库", done: "已完成" }[status.phase] || "正在处理";
-    const countText = total ? `${processed} / ${total}（${pct}%）` : `已处理 ${processed} 条`;
-    setBusy(`${phaseText} ${countText}`, pct, status.dataset_id ? `数据集 ${status.dataset_id}` : "请稍候，进度会持续更新");
     if (status.status === "done") return status.result;
     if (status.status === "failed") throw new Error(status.error || "清洗任务失败");
-    await new Promise((resolve) => setTimeout(resolve, 400));
+    await new Promise(resolve => setTimeout(resolve, document.hidden ? 10000 : 2000));
   }
 }
 
@@ -2777,13 +2889,13 @@ function bindRecordDrawer(root) {
 }
 
 async function renderCleanData(seq) {
-  const [, datasets, generationJobs] = await Promise.all([loadBase(), api("/api/clean/datasets"), api("/api/clean/jobs")]);
+  const [labels, datasets, generationJobs] = await Promise.all([api("/api/jobs?view=progress"), api("/api/clean/datasets?view=summary"), api("/api/clean/jobs?view=summary")]);
   if (seq !== renderSeq) return;
   state.cleanDatasets = datasets;
   state.cleanJobs = generationJobs;
   const flows = new Map(datasets.map((item) => {
     const belongs = (job) => job.dataset_id === item.id;
-    return [String(item.id), datasetWorkflow(item, generationJobs.filter(belongs), state.jobs.filter(belongs))];
+    return [String(item.id), datasetWorkflow(item, generationJobs.filter(belongs), labels.filter(belongs))];
   }));
   $("top-actions").innerHTML = `<button class="primary" id="c-new">导入数据</button>`;
   $("c-new").onclick = openImport;
@@ -2864,7 +2976,10 @@ function bindImport() {
       return;
     }
     dialog.close();
-    setBusy("正在导入并扫描", 0, "正在统计实际记录数");
+    const startedAt = renderSeq;
+    toast("正在上传，提交后可在任务中心查看进度");
+    fileInput.value = $("c-path").value = $("c-name").value = $("c-dim").value = "";
+    showFile();
     try {
       const started = file
         ? await api("/api/clean/import", {
@@ -2878,15 +2993,10 @@ function bindImport() {
         })
         : await api("/api/clean/import-path", jsonBody({ path, name, dimension }));
       const report = await waitCleanJob(started.import_id);
-      fileInput.value = $("c-path").value = $("c-name").value = $("c-dim").value = "";
-      showFile();
       toast(`已导入 ${report.inserted} 条${report.rejected ? `，拦截 ${report.rejected} 条` : ""}，扫描并质检完成`);
-      openDataset(report.dataset_id);
+      if (renderSeq === startedAt && !dialog.open) openDataset(report.dataset_id);
     } catch (err) {
-      openImport();
-      $("c-error").textContent = err.message;
-    } finally {
-      setBusy("");
+      toast(err.message);
     }
   };
 }
@@ -2982,17 +3092,19 @@ function renderDatasetSamples(root, records, reload) {
 
 function bindDatasetActions(current) {
   if ($("c-scan")) $("c-scan").onclick = async () => {
-    setBusy("正在重新扫描并质检", 0, current.name);
+    const button = $("c-scan");
+    const startedAt = renderSeq;
+    button.disabled = true;
     try {
       const started = await api(`/api/clean/datasets/${current.id}/scan`, { method: "POST" });
       await waitCleanJob(started.scan_id);
       toast("已重新扫描并完成质检");
-      state.cleanFilter.offset = 0;
-      render();
+      if (renderSeq === startedAt) state.cleanFilter.offset = 0;
+      if (renderSeq === startedAt) render();
     } catch (err) {
       toast(err.message);
     } finally {
-      setBusy("");
+      button.disabled = false;
     }
   };
   if ($("c-del")) $("c-del").onclick = async () => {
@@ -3049,6 +3161,7 @@ function openCleanJob(id) {
     state.cleanJobItemFilter = { status: "", kind: "", model: "", dimension: "", offset: 0 };
     state.cleanJobTab = "params";
   }
+  state.cleanDetailLive = true;
   state.cleanJobId = nextId;
   setPage("cleanJob");
 }
@@ -3210,8 +3323,12 @@ function captureCleanJobForm() {
 // local：只改了表单选项，用已有数据重绘，不重新请求。
 async function renderCleanJobs(seq, local = false) {
   if (!local) {
-    const [, datasets, jobs] = await Promise.all([loadBase(), api("/api/clean/datasets"), api("/api/clean/jobs")]);
+    const [models, datasets, jobs] = await Promise.all([
+      state.cleanJobsView === "create" ? api("/api/models") : state.models,
+      state.cleanJobsView === "create" ? api("/api/clean/datasets") : state.cleanDatasets,
+      api("/api/clean/jobs?view=summary")]);
     if (seq !== renderSeq) return;
+    state.models = models;
     state.cleanDatasets = datasets;
     state.cleanJobs = jobs;
   }
@@ -3219,7 +3336,7 @@ async function renderCleanJobs(seq, local = false) {
   if (!state.cleanDatasets.some((item) => String(item.id) === String(state.cleanJobForm.dataset))) {
     state.cleanJobForm.dataset = state.cleanDatasets[0] ? String(state.cleanDatasets[0].id) : "";
   }
-  if (!local && !state.cleanJobModelIds.length) state.cleanJobModelIds = models.slice(0, 2).map((item) => item.id);
+  if (!local && state.cleanJobsView === "create" && !state.cleanJobModelIds.length) state.cleanJobModelIds = models.slice(0, 2).map((item) => item.id);
   const creatingClean = state.cleanJobsView === "create";
   if (creatingClean && !local) {
     const dataset = state.cleanJobForm.dataset;
@@ -3297,9 +3414,11 @@ async function renderCleanJobs(seq, local = false) {
     if (!state.cleanJobModelIds.length) return toast("请至少选择一个模型");
     if (state.cleanJobForm.mode === "augment" && !(state.cleanJobForm.augmentDimensions || []).length) return toast("请至少选择一个维度");
     if (state.cleanJobForm.mode === "augment" && !(state.cleanJobForm.augmentLabels || []).length) return toast("请至少选择一个风险等级");
-    if ($("g-start")) $("g-start").disabled = true;
+    if (state.cleanJobCreating) return;
+    const startSeq = renderSeq;
+    $("g-start").disabled = true;
     state.cleanJobCreating = true;
-    setBusy("正在创建生成任务", 8, "正在整理待处理样本并写入任务，请稍候");
+    toast("正在准备生成队列，可切换页面，完成后可在任务中心查看");
     try {
       const result = await api("/api/clean/jobs", jsonBody({
         name: state.cleanJobForm.name,
@@ -3322,6 +3441,7 @@ async function renderCleanJobs(seq, local = false) {
         risk_labels: state.cleanJobForm.augmentLabels || [],
         augment_count: state.cleanJobForm.augmentCount,
       }));
+      if (renderSeq !== startSeq) return toast(`已创建生成任务 #${result.job_id}`);
       state.cleanJobId = result.job_id;
       state.cleanJobsView = "work";
       state.cleanJobItemFilter = { status: "", kind: "", model: "", dimension: "", offset: 0 };
@@ -3331,8 +3451,7 @@ async function renderCleanJobs(seq, local = false) {
       toast(err.message);
     } finally {
       state.cleanJobCreating = false;
-      setBusy("");
-      if ($("g-start")) $("g-start").disabled = false;
+      if ($("g-start") && state.page === "cleanJobs" && state.cleanJobsView === "create") render();
     }
   };
   if ($("g-import")) $("g-import").onclick = async () => {
@@ -3423,10 +3542,12 @@ async function renderCleanJobDetail(seq) {
     setPage("cleanJobs");
     return;
   }
-  await loadBase();
   let detail = null;
   try {
     detail = await api(`/api/clean/jobs/${state.cleanJobId}`);
+    if (seq !== renderSeq) return;
+    state.cleanDetailLive = jobIsLive(detail);
+    state.cleanProgress = detail;
   } catch (err) {
     toast(err.message || "生成任务不存在");
     state.cleanJobId = null;
@@ -3676,7 +3797,7 @@ function reviewDetailHtml(current, step) {
 }
 
 async function lastCleanJobParams(datasetId) {
-  const jobs = state.cleanJobs.length ? state.cleanJobs : await api("/api/clean/jobs");
+  const jobs = state.cleanJobs.length ? state.cleanJobs : await api("/api/clean/jobs?view=summary");
   state.cleanJobs = jobs;
   return jobs.find((item) => String(item.dataset_id) === String(datasetId) && (item.model_ids || []).length) || null;
 }
@@ -3937,50 +4058,54 @@ async function renderCleanReview(seq) {
     render();
   };
   if ($("r-audit")) $("r-audit").onclick = async () => {
-    setBusy("正在按导入规则重新审核", 0);
+    const button = $("r-audit");
+    const startedAt = renderSeq;
+    button.disabled = true;
     try {
       const started = await api(`/api/clean/datasets/${datasetId}/audit`, { method: "POST" });
       const result = await waitCleanJob(started.scan_id);
       const scan = (result && result.scan) || {};
       toast(scan.audit_passed ? "审核全部通过，可以发布" : `审核未通过，发现 ${scan.findings || 0} 个问题`);
-      render();
+      if (renderSeq === startedAt) render();
     } catch (err) {
       toast(err.message);
     } finally {
-      setBusy("");
+      button.disabled = false;
     }
   };
   if ($("r-pass")) $("r-pass").onclick = async () => {
     if (passed) return;
     const remain = preview ? (preview.open_findings || 0) : 0;
     if (!await confirmBox("一键通过", remain ? `将保留当前 ${remain} 条审核问题对应的现有正文，并视为审核通过。` : "将把当前数据集视为审核通过。")) return;
-    setBusy("正在一键通过", 0, "请稍候，进度会持续更新");
-    if ($("r-pass")) $("r-pass").disabled = true;
+    const button = $("r-pass");
+    const startedAt = renderSeq;
+    button.disabled = true;
     try {
       const started = await api(`/api/clean/datasets/${datasetId}/pass-audit`, { method: "POST" });
       const result = await waitCleanJob(started.scan_id);
       toast(result.preview && result.preview.can_publish ? "已一键通过，可以发布" : "已一键通过");
-      render();
+      if (renderSeq === startedAt) render();
     } catch (err) {
       toast(err.message);
     } finally {
-      setBusy("");
+      button.disabled = false;
     }
   };
   if ($("r-publish")) $("r-publish").onclick = async () => {
     if (!preview || !preview.can_publish) return toast(reviewStatusText(preview));
     if (!await confirmBox("发布到样本库", `自动审核已通过，将发布 ${dsNumber(preview.will_publish)} 条完整问答。${preview.rejected ? `已排除的 ${dsNumber(preview.rejected)} 条不进样本库。` : ""}正文有改动的样本，原标签会标为待复核。`)) return;
-    setBusy("正在发布到样本库", 0, `准备发布 ${preview.will_publish} 条`);
-    if ($("r-publish")) $("r-publish").disabled = true;
+    const button = $("r-publish");
+    const startedAt = renderSeq;
+    button.disabled = true;
     try {
       const started = await api(`/api/clean/datasets/${datasetId}/publish`, { method: "POST" });
       const result = await waitCleanJob(started.scan_id);
       toast(`已发布 ${result.published} 条`);
-      render();
+      if (renderSeq === startedAt) render();
     } catch (err) {
       toast(err.message);
     } finally {
-      setBusy("");
+      button.disabled = false;
     }
   };
   paintReviewQueue(queue, preview, datasetId);
@@ -4133,9 +4258,12 @@ async function refreshJobProgress() {
   if (progressRefreshing || jobsLoading || state.page !== "jobs" || state.jobsView === "create") return;
   progressRefreshing = true;
   try {
-    const jobs = await api("/api/jobs");
-    if (state.page !== "jobs" || state.jobsView === "create") return;
+    const seq = renderSeq;
+    const progress = await api("/api/jobs?view=progress");
+    if (seq !== renderSeq || state.page !== "jobs" || state.jobsView === "create") return;
     const before = state.jobs.find((item) => item.id === state.jobId);
+    if (progress.length !== state.jobs.length || progress.some((p,i) => p.id !== state.jobs[i].id)) return render();
+    const jobs = progress.map((p,i) => ({...state.jobs[i], ...p}));
     state.jobs = jobs;
     const current = jobs.find((item) => item.id === state.jobId);
     if (jobIsLive(before) && !jobIsLive(current)) return render();
@@ -4147,8 +4275,31 @@ async function refreshJobProgress() {
   }
 }
 
+async function refreshGenerationProgress() {
+  if (progressRefreshing) return;
+  progressRefreshing = true;
+  const seq = renderSeq;
+  try {
+    const rows = await api("/api/clean/jobs?view=progress");
+    if (seq !== renderSeq || document.hidden || !$("drawer").hidden || !$("modal").hidden) return;
+    const changed = (a,b) => !b || ["id","status","done","total","failed"].some(k => a[k] !== b[k]);
+    if (state.page === "cleanJob") {
+      const current = rows.find(r => r.id === state.cleanJobId);
+      if (!current || changed(current,state.cleanProgress)) await render();
+    } else if (state.page === "cleanJobs" && !creatingTask()) {
+      if (rows.length !== state.cleanJobs.length || rows.some((r,i) => changed(r,state.cleanJobs[i]))) await render();
+    }
+  } catch (err) {
+    toast(err.message);
+  } finally {
+    progressRefreshing = false;
+  }
+}
+
+let rendering = 0;
 async function render() {
   const seq = ++renderSeq;
+  rendering++;
   const watchJobs = state.page === "jobs";
   if (watchJobs) jobsLoading += 1;
   paintSection();
@@ -4166,9 +4317,11 @@ async function render() {
     if (state.page === "samples") await renderSamples(seq);
     if (state.page === "jobs") await renderJobs(seq);
     if (state.page === "eval") await renderEval(seq);
+    if (state.page === "operations") await renderOperations(seq);
   } catch (err) {
     if (seq === renderSeq) toast(err.message);
   } finally {
+    rendering--;
     if (watchJobs) jobsLoading = Math.max(0, jobsLoading - 1);
   }
 }
@@ -4212,11 +4365,15 @@ api("/api/server-info").then((info) => {
   $("server-address").innerHTML = `访问地址 ${esc(location.host)}${local && info.lan ? `<br>其他主机 ${esc(info.lan)}${info.protected ? "（需密码）" : ""}` : ""}`;
 }).catch(() => {});
 
-loadBase().then(() => {
+api("/api/dimensions").then(dimensions => {
+  state.dimensions = dimensions;
   if (location.hash.startsWith("#cleanDataset/")) followRoute();
   else setPage(location.hash.slice(1) || "overview");
 });
 setInterval(() => {
+  if (document.hidden || rendering) return;
+  if (state.page === "overview" && Date.now() < nextOverviewPoll) return;
+  if (state.page === "cleanJob" && state.cleanDetailLive === false) return;
   if (!["jobs", "overview", "cleanJobs", "cleanJob"].includes(state.page)) return;
   if (creatingTask()) return;
   if (state.page === "jobs") {
@@ -4231,5 +4388,6 @@ setInterval(() => {
   const active = document.activeElement;
   if (active && ["INPUT", "SELECT", "TEXTAREA"].includes(active.tagName)) return;
   if (!$("drawer").hidden || !$("modal").hidden || $("import-dialog").open) return;
+  if (state.page === "cleanJobs" || state.page === "cleanJob") return refreshGenerationProgress();
   render();
 }, 2500);

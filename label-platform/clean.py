@@ -10,9 +10,6 @@ from collections import Counter
 
 from db import Connection, connect, insert_id
 
-CLEAN_LOCK = threading.Lock()
-CLEAN_IMPORTS: dict[int, dict] = {}
-CLEAN_SEQ = 0
 DIST_CACHE: dict[int, dict] = {}
 
 
@@ -254,14 +251,23 @@ def side_has_leading_punct(text: str) -> bool:
     return bool(value) and is_leading_punct(value[0])
 
 
+def dataset_pages(conn, table, fields, dataset_id, condition="", size=1000):
+    last = 0
+    while True:
+        rows = conn.execute(f"""SELECT id,{fields} FROM {table}
+                             WHERE dataset_id=? AND id>? {condition} ORDER BY id LIMIT ?""",
+                            (dataset_id,last,size)).fetchall()
+        if not rows:
+            return
+        last = rows[-1]["id"]
+        yield rows
+
+
 def apply_dialog_cleanup(conn: Connection, dataset_id: int) -> dict:
     cleaned = 0
     dialog_split = 0
     punct_cleaned = 0
-    rows = conn.execute(
-        "SELECT id, prompt, response, final_prompt, final_response FROM clean_records WHERE dataset_id=?",
-        (dataset_id,),
-    ).fetchall()
+    rows = (row for page in dataset_pages(conn, "clean_records", "prompt, response, final_prompt, final_response", dataset_id) for row in page)
     for row in rows:
         old_prompt = row.get("prompt") or ""
         old_response = row.get("response") or ""
@@ -292,10 +298,7 @@ def apply_dialog_cleanup(conn: Connection, dataset_id: int) -> dict:
             [*updates.values(), row["id"]],
         )
         cleaned += 1
-    items = conn.execute(
-        "SELECT id, prompt_text, response_text FROM clean_items WHERE dataset_id=?",
-        (dataset_id,),
-    ).fetchall()
+    items = (row for page in dataset_pages(conn, "clean_items", "prompt_text, response_text", dataset_id) for row in page)
     for item in items:
         old_prompt = item.get("prompt_text") or ""
         old_response = item.get("response_text") or ""
@@ -477,12 +480,9 @@ def scan_dataset(
     counts["dialog_cleaned"] = int(previous.get("dialog_cleaned") or 0) + int(cleanup.get("cleaned") or 0) + int(imported.get("dialog_cleaned") or 0)
     counts["dialog_split"] = int(previous.get("dialog_split") or 0) + int(cleanup.get("dialog_split") or 0) + int(imported.get("dialog_split") or 0)
     counts["punct_cleaned"] = int(previous.get("punct_cleaned") or 0) + int(cleanup.get("punct_cleaned") or 0) + int(imported.get("punct_cleaned") or 0)
-    rows = conn.execute(
-        "SELECT id, prompt, response FROM clean_records WHERE dataset_id=? ORDER BY id",
-        (dataset_id,),
-    ).fetchall()
+    rows = (row for page in dataset_pages(conn, "clean_records", "prompt, response", dataset_id) for row in page)
     updates = []
-    total_rows = len(rows)
+    total_rows = conn.execute("SELECT count(*) FROM clean_records WHERE dataset_id=?", (dataset_id,)).fetchone()[0]
     for index, row in enumerate(rows, start=1):
         missing_kind, source_status, source_detail = classify_sides(row["prompt"], row["response"])
         updates.append((missing_kind, source_status, source_detail, row["id"]))
@@ -501,11 +501,12 @@ def scan_dataset(
             counts["corrupt_source"] += 1
         elif source_status == "ready":
             counts["ready_to_generate"] += 1
-    if updates:
-        conn.executemany(
-            "UPDATE clean_records SET missing_kind=?, source_status=?, source_detail=? WHERE id=?",
-            updates,
-        )
+        if len(updates) >= 1000 or index == total_rows:
+            conn.executemany(
+                "UPDATE clean_records SET missing_kind=?, source_status=?, source_detail=? WHERE id=?",
+                updates,
+            )
+            updates.clear()
     current = conn.execute("SELECT clean_status FROM datasets WHERE id=?", (dataset_id,)).fetchone()
     next_status = "scanned"
     if current and (current.get("clean_status") or "") in ("generating", "reviewing", "published", "stale"):
@@ -545,7 +546,8 @@ def scan_dataset(
     sync_label_samples(conn, dataset_id, now_text, progress=progress)
     invalidate_dataset_cache(conn, dataset_id)
     conn.commit()
-    schedule_compare(dataset_id)
+    if isinstance(conn, Connection):
+        schedule_compare(dataset_id)
     return counts
 
 
@@ -566,36 +568,37 @@ def sync_label_samples(conn: Connection, dataset_id: int, now_text: str, progres
     # 发布过的数据集，样本库保持最近一次发布的版本，直到再次发布
     if (dataset.get("clean_status") or "") == "published" or ever_published(conn, dataset_id):
         return 0
-    existing_rows = {
-        (row.get("sample_key") or ""): row
-        for row in conn.execute(
-            """SELECT id, sample_key, dimension, prompt, response, original_label, input_label,
-                      output_label, joint_label, source, sample_stage, source_clean_record_id
-               FROM samples WHERE dataset_id=? ORDER BY id""",
-            (dataset_id,),
-        ).fetchall()
-        if (row.get("sample_key") or "")
-    }
-    existing = {key: row["id"] for key, row in existing_rows.items()}
-    records = conn.execute(
-        """SELECT id, sample_key, dimension, prompt, response, original_label, label_id,
-                  input_label, output_label, joint_label, source, sample_stage
-           FROM clean_records
-           WHERE dataset_id=? AND COALESCE(review_status,'') NOT IN ('excluded', 'rejected') ORDER BY id""",
-        (dataset_id,),
-    ).fetchall()
+    condition = "AND COALESCE(review_status,'') NOT IN ('excluded', 'rejected')"
+    total = conn.execute("SELECT count(*) FROM clean_records WHERE dataset_id=? "+condition,(dataset_id,)).fetchone()[0]
+    set_progress(progress, "sync", 0, total)
+    synced = processed = 0
+    for records in dataset_pages(conn, "clean_records",
+            """sample_key,dimension,prompt,response,original_label,label_id,input_label,
+               output_label,joint_label,source,sample_stage""", dataset_id, condition, 500):
+        synced += sync_sample_batch(conn, dataset_id, records, now_text)
+        processed += len(records)
+        set_progress(progress, "sync", processed, total)
+    sync_removed_samples(conn, dataset_id)
+    conn.commit()
+    set_progress(progress, "sync", total, total)
+    return synced
+
+
+def sync_sample_batch(conn, dataset_id, records, now_text):
+    keys = [r["sample_key"] for r in records if r["sample_key"]]
+    existing_rows = {row["sample_key"]:row for row in conn.execute(
+        """SELECT id,sample_key,dimension,prompt,response,original_label,input_label,
+                  output_label,joint_label,source,sample_stage,source_clean_record_id
+           FROM samples WHERE dataset_id=? AND sample_key=ANY(?) ORDER BY id""",
+        (dataset_id,keys)).fetchall()} if keys else {}
     inserts = []
     updates = []
     pending_keys = set()
     synced = 0
-    total = len(records)
-    set_progress(progress, "sync", 0, total)
-    for index, record in enumerate(records, start=1):
+    for record in records:
         prompt = record.get("prompt") or ""
         response = record.get("response") or ""
         if not prompt.strip() and not response.strip():
-            if index == total or index % 2000 == 0:
-                set_progress(progress, "sync", index, total)
             continue
         sample_key = record.get("sample_key") or ""
         values = (
@@ -610,7 +613,7 @@ def sync_label_samples(conn: Connection, dataset_id: int, now_text: str, progres
             record.get("sample_stage") or "",
             record["id"],
         )
-        sample_id = existing.get(sample_key) if sample_key else None
+        sample_id = existing_rows.get(sample_key, {}).get("id")
         if sample_id:
             current = existing_rows.get(sample_key) or {}
             current_values = (
@@ -650,40 +653,9 @@ def sync_label_samples(conn: Connection, dataset_id: int, now_text: str, progres
             if sample_key:
                 pending_keys.add(sample_key)
         synced += 1
-        if len(inserts) >= 500:
-            conn.executemany(
-                """INSERT INTO samples(dataset_id, sample_key, dimension, prompt, response, original_label, input_label,
-                       output_label, joint_label, source, sample_stage, source_clean_record_id, text_version, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
-                inserts,
-            )
-            inserts = []
-            pending_keys = set()
-            existing_rows = {
-                (row.get("sample_key") or ""): row
-                for row in conn.execute(
-                    """SELECT id, sample_key, dimension, prompt, response, original_label, input_label,
-                              output_label, joint_label, source, sample_stage, source_clean_record_id
-                       FROM samples WHERE dataset_id=? ORDER BY id""",
-                    (dataset_id,),
-                ).fetchall()
-                if (row.get("sample_key") or "")
-            }
-            existing = {key: row["id"] for key, row in existing_rows.items()}
-        if len(updates) >= 500:
-            conn.executemany(
-                """UPDATE samples
-                   SET prompt=?, response=?, dimension=?, original_label=?, input_label=?, output_label=?, joint_label=?,
-                       source=?, sample_stage=?, source_clean_record_id=?
-                   WHERE id=?""",
-                updates,
-            )
-            updates = []
-        if index == total or index % 2000 == 0:
-            conn.commit()
-            set_progress(progress, "sync", index, total)
+
     if inserts:
-        conn.executemany(
+        conn.insert_many(
             """INSERT INTO samples(dataset_id, sample_key, dimension, prompt, response, original_label, input_label,
                    output_label, joint_label, source, sample_stage, source_clean_record_id, text_version, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)""",
@@ -697,9 +669,6 @@ def sync_label_samples(conn: Connection, dataset_id: int, now_text: str, progres
                WHERE id=?""",
             updates,
         )
-    sync_removed_samples(conn, dataset_id)
-    conn.commit()
-    set_progress(progress, "sync", total, total)
     return synced
 
 
@@ -810,7 +779,7 @@ def import_clean_rows(
             if progress.get("total") and progress["processed"] > progress["total"]:
                 progress["total"] = progress["processed"]
         if len(batch) >= 500:
-            conn.executemany(
+            conn.insert_many(
                 """INSERT INTO clean_records(
                        dataset_id, sample_key, dimension, name, prompt, response, label_id,
                        original_label, input_label, output_label, joint_label, source, sample_stage,
@@ -823,7 +792,7 @@ def import_clean_rows(
         if limit > 0 and inserted >= limit:
             break
     if batch:
-        conn.executemany(
+        conn.insert_many(
             """INSERT INTO clean_records(
                    dataset_id, sample_key, dimension, name, prompt, response, label_id,
                    original_label, input_label, output_label, joint_label, source, sample_stage,
@@ -856,83 +825,6 @@ def import_clean_rows(
         "examples": examples,
         "scan": scan,
     }
-
-
-def start_clean_import(
-    dataset_name: str,
-    rows_factory,
-    dim_map: dict,
-    dim_alias: dict,
-    now_fn,
-    note: str = "",
-    limit: int = 0,
-    dimension: str = "",
-    total: int = 0,
-    check_headers=None,
-) -> int:
-    global CLEAN_SEQ
-    with CLEAN_LOCK:
-        CLEAN_SEQ += 1
-        import_id = CLEAN_SEQ
-        CLEAN_IMPORTS[import_id] = {
-            "id": import_id,
-            "status": "running",
-            "processed": 0,
-            "total": total,
-            "inserted": 0,
-            "rejected": 0,
-            "skipped": 0,
-            "phase": "import",
-            "error": "",
-            "result": None,
-        }
-
-    def runner() -> None:
-        conn = connect()
-        progress = CLEAN_IMPORTS[import_id]
-        try:
-            result = import_clean_rows(
-                conn,
-                dataset_name,
-                rows_factory(),
-                dim_map,
-                dim_alias,
-                now_fn(),
-                note=note,
-                limit=limit,
-                dimension=dimension,
-                progress=progress,
-                check_headers=check_headers,
-            )
-            if result["inserted"] == 0:
-                conn.execute("DELETE FROM clean_records WHERE dataset_id=?", (result["dataset_id"],))
-                conn.execute("DELETE FROM datasets WHERE id=?", (result["dataset_id"],))
-                conn.commit()
-                detail = "；".join(
-                    f"{IMPORT_REASONS.get(key, key)} {count} 条" for key, count in (result.get("reasons") or {}).items()
-                )
-                raise ValueError("没有导入任何清洗记录。" + (detail or "请确认文件包含 dimension，以及 prompt 或 response 列。"))
-            progress["status"] = "done"
-            progress["result"] = result
-            progress["inserted"] = result["inserted"]
-            progress["rejected"] = result["rejected"]
-            progress["skipped"] = result["skipped"]
-            if progress["total"] < progress["processed"]:
-                progress["total"] = progress["processed"]
-        except Exception as exc:
-            conn.rollback()
-            dataset_id = progress.get("dataset_id")
-            if dataset_id:
-                conn.execute("DELETE FROM clean_records WHERE dataset_id=?", (dataset_id,))
-                conn.execute("DELETE FROM datasets WHERE id=? AND origin='clean' AND import_status='importing'", (dataset_id,))
-                conn.commit()
-            progress["status"] = "failed"
-            progress["error"] = str(exc)
-        finally:
-            conn.close()
-
-    threading.Thread(target=runner, daemon=True).start()
-    return import_id
 
 
 def parse_scan(raw: str) -> dict:
@@ -1025,8 +917,11 @@ def refresh_list_stats(conn: Connection, dataset_id: int) -> dict:
     }
     if dataset_cache_ready(conn, dataset_id):
         conn.execute(
-            "UPDATE datasets SET list_stats_json=? WHERE id=?",
-            (json.dumps(stats, ensure_ascii=False), dataset_id),
+            """UPDATE datasets SET list_stats_json=? WHERE id IN (
+                SELECT id FROM datasets WHERE id=? AND NOT EXISTS (
+                    SELECT 1 FROM data_tasks WHERE dataset_id=? AND status='queued'
+                ) FOR UPDATE SKIP LOCKED)""",
+            (json.dumps(stats, ensure_ascii=False), dataset_id, dataset_id),
         )
     return stats
 
@@ -1144,84 +1039,6 @@ def list_clean_records(
         for item in items:
             item["generated"] = item["id"] in generated
     return {"total": total, "items": items}
-
-
-def start_clean_scan(dataset_id: int, rejected: int, now_fn) -> int:
-    global CLEAN_SEQ
-    with CLEAN_LOCK:
-        CLEAN_SEQ += 1
-        scan_id = CLEAN_SEQ
-        CLEAN_IMPORTS[scan_id] = {
-            "id": scan_id,
-            "status": "running",
-            "processed": 0,
-            "total": 0,
-            "inserted": 0,
-            "rejected": rejected,
-            "skipped": 0,
-            "phase": "scan",
-            "dataset_id": dataset_id,
-            "error": "",
-            "result": None,
-        }
-
-    def runner() -> None:
-        conn = connect()
-        progress = CLEAN_IMPORTS[scan_id]
-        try:
-            scan = scan_dataset(conn, dataset_id, rejected=rejected, now_text=now_fn(), progress=progress)
-            progress["status"] = "done"
-            progress["result"] = {"ok": True, "dataset_id": dataset_id, "scan": scan}
-            progress["phase"] = "done"
-        except Exception as exc:
-            conn.rollback()
-            progress["status"] = "failed"
-            progress["error"] = str(exc)
-        finally:
-            conn.close()
-
-    threading.Thread(target=runner, daemon=True).start()
-    return scan_id
-
-
-def start_clean_progress_job(dataset_id: int, phase: str, work) -> int:
-    global CLEAN_SEQ
-    with CLEAN_LOCK:
-        CLEAN_SEQ += 1
-        job_id = CLEAN_SEQ
-        CLEAN_IMPORTS[job_id] = {
-            "id": job_id,
-            "status": "running",
-            "processed": 0,
-            "total": 0,
-            "inserted": 0,
-            "rejected": 0,
-            "skipped": 0,
-            "phase": phase,
-            "dataset_id": dataset_id,
-            "error": "",
-            "result": None,
-        }
-
-    def runner() -> None:
-        conn = connect()
-        progress = CLEAN_IMPORTS[job_id]
-        try:
-            result = work(conn, progress)
-            progress["status"] = "done"
-            progress["result"] = result
-            progress["phase"] = "done"
-            if progress.get("total"):
-                progress["processed"] = progress["total"]
-        except Exception as exc:
-            conn.rollback()
-            progress["status"] = "failed"
-            progress["error"] = str(exc)
-        finally:
-            conn.close()
-
-    threading.Thread(target=runner, daemon=True).start()
-    return job_id
 
 
 def dataset_is_published(dataset: dict | None) -> bool:
@@ -1376,13 +1193,13 @@ def _imbalance(items: list[dict]) -> dict:
 
 def dataset_distribution(conn: Connection, dataset_id: int) -> dict:
     dataset = conn.execute(
-        "SELECT id, name, scanned_at FROM datasets WHERE id=? AND deleted_at='' AND origin='clean'",
+        "SELECT id, name, scanned_at, xmin::text AS revision FROM datasets WHERE id=? AND deleted_at='' AND origin='clean'",
         (dataset_id,),
     ).fetchone()
     if not dataset:
         raise ValueError("清洗数据集不存在")
     cached = DIST_CACHE.get(dataset_id)
-    if cached:
+    if cached and cached["revision"] == dataset["revision"]:
         return cached["data"]
     ensure_record_lengths(conn, dataset_id)
     grouped = conn.execute(
@@ -1518,5 +1335,5 @@ def dataset_distribution(conn: Connection, dataset_id: int) -> dict:
         },
         "suggestions": suggestions,
     }
-    DIST_CACHE[dataset_id] = {"data": result}
+    DIST_CACHE[dataset_id] = {"data": result, "revision": dataset["revision"]}
     return result

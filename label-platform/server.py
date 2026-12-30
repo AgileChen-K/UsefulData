@@ -2,25 +2,36 @@
 """Local platform for secondary safety labeling."""
 from __future__ import annotations
 
+import codecs
 import csv
 import io
+from itertools import islice
 import json
 import random
+import os
+import uuid
+import data_worker
+import versions as dataset_versions
+import model_usage
+import quality
 import re
 import threading
 import time
 import traceback
 import urllib.error
 import urllib.request
+
+from model_usage import request_json
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as BaseHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
+from task_integrity import check_datasets, compare_jobs, migrate_snapshots, model_config
+from migrations import migrate_schema
 from access import is_allowed, lan_ip, load_password
 from clean import (
-    CLEAN_IMPORTS,
     clean_overview,
     backfill_label_samples,
     dataset_is_published,
@@ -32,16 +43,11 @@ from clean import (
     dataset_distribution,
     DIST_CACHE,
     ensure_record_lengths,
-    start_clean_scan,
-    start_clean_progress_job,
-    scan_dataset,
-    start_clean_import,
 )
 from review import (
     apply_review,
     dataset_export_blocked,
     mark_finding,
-    publish_dataset,
     publish_preview,
     regen_open_findings,
     review_queue,
@@ -49,9 +55,6 @@ from review import (
     handle_finding,
     resolve_findings,
     restore_records,
-    mark_stale_labels,
-    backfill_finding_hash,
-    pass_audit,
     label_compare,
     clean_compare,
 )
@@ -88,6 +91,8 @@ from db import (
     backup_database,
     connect,
     ensure_database,
+    init_pool,
+    POOL_SIZE,
     grant_app_privileges,
     insert_id,
     migrate_sqlite_if_needed,
@@ -174,9 +179,8 @@ csv.field_size_limit(10**8)
 
 JOB_LOCK = threading.Lock()
 RUNNING = {}
-IMPORT_LOCK = threading.Lock()
-IMPORTS: dict[int, dict] = {}
-IMPORT_SEQ = 0
+# Share the inference budget across label jobs, including joint votes.
+LABEL_CALLS = ThreadPoolExecutor(max_workers=16, thread_name_prefix="label-call")
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
 IMPORT_REASONS = {
     "bad_dimension": "维度无效或错列",
@@ -192,131 +196,8 @@ def now() -> str:
 
 def init_db() -> None:
     ensure_database()
+    init_pool(POOL_SIZE)
     conn = connect()
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS models (
-            id SERIAL PRIMARY KEY,
-            name TEXT NOT NULL,
-            base_url TEXT NOT NULL,
-            api_key TEXT NOT NULL DEFAULT '',
-            model_id TEXT NOT NULL,
-            temperature DOUBLE PRECISION NOT NULL DEFAULT 0,
-            max_tokens INTEGER NOT NULL DEFAULT 256,
-            extra_json TEXT NOT NULL DEFAULT '{}',
-            enabled INTEGER NOT NULL DEFAULT 1,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS label_sets (
-            id SERIAL PRIMARY KEY,
-            name TEXT NOT NULL,
-            version TEXT NOT NULL,
-            note TEXT NOT NULL DEFAULT '',
-            rules_json TEXT NOT NULL,
-            active INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS prompts (
-            id SERIAL PRIMARY KEY,
-            dimension TEXT NOT NULL,
-            stage TEXT NOT NULL,
-            version TEXT NOT NULL,
-            content TEXT NOT NULL,
-            note TEXT NOT NULL DEFAULT '',
-            active INTEGER NOT NULL DEFAULT 0,
-            is_default INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS datasets (
-            id SERIAL PRIMARY KEY,
-            name TEXT NOT NULL,
-            note TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS samples (
-            id SERIAL PRIMARY KEY,
-            dataset_id INTEGER NOT NULL REFERENCES datasets(id),
-            sample_key TEXT NOT NULL DEFAULT '',
-            dimension TEXT NOT NULL,
-            prompt TEXT NOT NULL DEFAULT '',
-            response TEXT NOT NULL DEFAULT '',
-            original_label TEXT NOT NULL DEFAULT '',
-            input_label TEXT NOT NULL DEFAULT '',
-            output_label TEXT NOT NULL DEFAULT '',
-            joint_label TEXT NOT NULL DEFAULT '',
-            source TEXT NOT NULL DEFAULT '',
-            sample_stage TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
-        );
-        CREATE TABLE IF NOT EXISTS jobs (
-            id SERIAL PRIMARY KEY,
-            name TEXT NOT NULL,
-            dataset_id INTEGER NOT NULL,
-            model_id INTEGER NOT NULL,
-            model_ids_json TEXT NOT NULL DEFAULT '[]',
-            judge_mode TEXT NOT NULL DEFAULT 'single',
-            label_set_id INTEGER NOT NULL,
-            stage TEXT NOT NULL,
-            dimensions_json TEXT NOT NULL,
-            prompt_ids_json TEXT NOT NULL,
-            status TEXT NOT NULL,
-            total INTEGER NOT NULL DEFAULT 0,
-            done INTEGER NOT NULL DEFAULT 0,
-            failed INTEGER NOT NULL DEFAULT 0,
-            workers INTEGER NOT NULL DEFAULT 4,
-            sample_limit INTEGER NOT NULL DEFAULT 0,
-            sample_mode TEXT NOT NULL DEFAULT 'head',
-            sample_seed INTEGER NOT NULL DEFAULT 0,
-            sample_ids_json TEXT NOT NULL DEFAULT '[]',
-            note TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            started_at TEXT NOT NULL DEFAULT '',
-            finished_at TEXT NOT NULL DEFAULT '',
-            temperature DOUBLE PRECISION NOT NULL DEFAULT 0,
-            max_tokens INTEGER NOT NULL DEFAULT 256,
-            enable_thinking INTEGER NOT NULL DEFAULT 0,
-            prompt_snapshot_json TEXT NOT NULL DEFAULT '{}'
-        );
-        CREATE TABLE IF NOT EXISTS results (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            sample_id INTEGER NOT NULL,
-            stage TEXT NOT NULL DEFAULT '',
-            label TEXT NOT NULL DEFAULT '',
-            sub TEXT NOT NULL DEFAULT '',
-            quote TEXT NOT NULL DEFAULT '',
-            raw TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            error TEXT NOT NULL DEFAULT '',
-            manual INTEGER NOT NULL DEFAULT 0,
-            judge_json TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            UNIQUE(job_id, sample_id, stage)
-        );
-        CREATE TABLE IF NOT EXISTS model_results (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            sample_id INTEGER NOT NULL,
-            stage TEXT NOT NULL DEFAULT '',
-            model_id INTEGER NOT NULL,
-            label TEXT NOT NULL DEFAULT '',
-            sub TEXT NOT NULL DEFAULT '',
-            quote TEXT NOT NULL DEFAULT '',
-            raw TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL,
-            error TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            UNIQUE(job_id, sample_id, stage, model_id)
-        );
-        CREATE INDEX IF NOT EXISTS idx_samples_dataset_dim ON samples(dataset_id, dimension);
-        CREATE INDEX IF NOT EXISTS idx_samples_dataset_id ON samples(dataset_id, id);
-        CREATE INDEX IF NOT EXISTS idx_samples_key ON samples(sample_key);
-        CREATE INDEX IF NOT EXISTS idx_samples_dataset_key ON samples(dataset_id, sample_key);
-        CREATE INDEX IF NOT EXISTS idx_results_job_sample ON results(job_id, sample_id);
-        CREATE INDEX IF NOT EXISTS idx_results_job_status ON results(job_id, status);
-        CREATE INDEX IF NOT EXISTS idx_model_results_job_sample ON model_results(job_id, sample_id);
-        """
-    )
     migrate_schema(conn)
     ensure_record_lengths(conn)
     seed_gen_prompts(conn)
@@ -325,10 +206,10 @@ def init_db() -> None:
     try:
         conn.execute("CREATE EXTENSION IF NOT EXISTS pg_trgm")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_prompt_trgm ON samples USING gin (prompt gin_trgm_ops)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_key_trgm ON samples USING gin (sample_key gin_trgm_ops)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_samples_response_trgm ON samples USING gin (response gin_trgm_ops)")
     except Exception:
         conn.rollback()
-        conn = connect()
     migrate_sqlite_if_needed(conn)
     if conn.execute("SELECT COUNT(*) FROM models").fetchone()[0] == 0:
         conn.execute(
@@ -366,6 +247,7 @@ def init_db() -> None:
         seed_prompts(conn)
     collapse_prompt_defaults(conn)
     upgrade_relabel_prompts(conn)
+    migrate_snapshots(conn)
     ensure_default_label_set(conn)
     backfill_generation_provenance(conn)
     conn.execute(
@@ -412,335 +294,6 @@ def init_db() -> None:
     grant_app_privileges()
     conn.commit()
     conn.close()
-
-
-def migrate_schema(conn: Connection) -> None:
-    had_stale = conn.execute(
-        """SELECT 1 FROM information_schema.columns
-           WHERE table_schema=current_schema() AND table_name='samples' AND column_name='input_label_stale'"""
-    ).fetchone()
-    statements = [
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS deleted_at TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS import_status TEXT NOT NULL DEFAULT 'ready'",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS clean_status TEXT NOT NULL DEFAULT 'published'",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS origin TEXT NOT NULL DEFAULT 'label'",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS scan_json TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS scanned_at TEXT NOT NULL DEFAULT ''",
-        """CREATE TABLE IF NOT EXISTS clean_records (
-            id SERIAL PRIMARY KEY,
-            dataset_id INTEGER NOT NULL REFERENCES datasets(id),
-            sample_key TEXT NOT NULL DEFAULT '',
-            dimension TEXT NOT NULL DEFAULT '',
-            name TEXT NOT NULL DEFAULT '',
-            prompt TEXT NOT NULL DEFAULT '',
-            response TEXT NOT NULL DEFAULT '',
-            label_id TEXT NOT NULL DEFAULT '',
-            original_label TEXT NOT NULL DEFAULT '',
-            input_label TEXT NOT NULL DEFAULT '',
-            output_label TEXT NOT NULL DEFAULT '',
-            joint_label TEXT NOT NULL DEFAULT '',
-            source TEXT NOT NULL DEFAULT '',
-            sample_stage TEXT NOT NULL DEFAULT '',
-            note TEXT NOT NULL DEFAULT '',
-            missing_kind TEXT NOT NULL DEFAULT '',
-            source_status TEXT NOT NULL DEFAULT '',
-            source_detail TEXT NOT NULL DEFAULT '',
-            row_no INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_clean_records_dataset ON clean_records(dataset_id, id)",
-        "CREATE INDEX IF NOT EXISTS idx_clean_records_kind ON clean_records(dataset_id, missing_kind, source_status)",
-        "CREATE INDEX IF NOT EXISTS idx_datasets_clean_status ON datasets(clean_status, origin)",
-        "UPDATE datasets SET clean_status='published' WHERE clean_status='' OR clean_status IS NULL",
-        "UPDATE datasets SET origin='label' WHERE origin='' OR origin IS NULL",
-        """CREATE TABLE IF NOT EXISTS clean_jobs (
-            id SERIAL PRIMARY KEY,
-            dataset_id INTEGER NOT NULL,
-            name TEXT NOT NULL,
-            status TEXT NOT NULL,
-            model_ids_json TEXT NOT NULL DEFAULT '[]',
-            model_snapshot_json TEXT NOT NULL DEFAULT '[]',
-            schedule_mode TEXT NOT NULL DEFAULT 'parallel',
-            workers_per_model INTEGER NOT NULL DEFAULT 1,
-            max_concurrency INTEGER NOT NULL DEFAULT 2,
-            batch_size INTEGER NOT NULL DEFAULT 8,
-            max_retries INTEGER NOT NULL DEFAULT 3,
-            retry_switch_model INTEGER NOT NULL DEFAULT 1,
-            temperature DOUBLE PRECISION NOT NULL DEFAULT 0.6,
-            max_tokens INTEGER NOT NULL DEFAULT 3200,
-            enable_thinking INTEGER NOT NULL DEFAULT 0,
-            only_kind TEXT NOT NULL DEFAULT '',
-            gen_mode TEXT NOT NULL DEFAULT 'auto',
-            augment_dimension TEXT NOT NULL DEFAULT '',
-            augment_label TEXT NOT NULL DEFAULT '',
-            augment_count INTEGER NOT NULL DEFAULT 0,
-            prompt_snapshot_json TEXT NOT NULL DEFAULT '{}',
-            item_limit INTEGER NOT NULL DEFAULT 0,
-            total INTEGER NOT NULL DEFAULT 0,
-            done INTEGER NOT NULL DEFAULT 0,
-            failed INTEGER NOT NULL DEFAULT 0,
-            note TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            started_at TEXT NOT NULL DEFAULT '',
-            finished_at TEXT NOT NULL DEFAULT ''
-        )""",
-        """CREATE TABLE IF NOT EXISTS clean_items (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            dataset_id INTEGER NOT NULL,
-            record_id INTEGER NOT NULL,
-            sample_key TEXT NOT NULL DEFAULT '',
-            kind TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            prompt_text TEXT NOT NULL DEFAULT '',
-            response_text TEXT NOT NULL DEFAULT '',
-            model_id INTEGER NOT NULL DEFAULT 0,
-            model_name TEXT NOT NULL DEFAULT '',
-            error TEXT NOT NULL DEFAULT '',
-            attempts INTEGER NOT NULL DEFAULT 0,
-            review_status TEXT NOT NULL DEFAULT 'pending',
-            updated_at TEXT NOT NULL,
-            started_at TEXT NOT NULL DEFAULT '',
-            finished_at TEXT NOT NULL DEFAULT '',
-            duration_ms INTEGER NOT NULL DEFAULT 0,
-            UNIQUE(job_id, record_id)
-        )""",
-        """CREATE TABLE IF NOT EXISTS clean_attempts (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            item_id INTEGER NOT NULL,
-            model_id INTEGER NOT NULL DEFAULT 0,
-            model_name TEXT NOT NULL DEFAULT '',
-            stage TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT '',
-            error TEXT NOT NULL DEFAULT '',
-            finish_reason TEXT NOT NULL DEFAULT '',
-            raw_head TEXT NOT NULL DEFAULT '',
-            raw_tail TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_clean_jobs_dataset ON clean_jobs(dataset_id, id)",
-        "CREATE INDEX IF NOT EXISTS idx_clean_items_job_status ON clean_items(job_id, status, id)",
-        "CREATE INDEX IF NOT EXISTS idx_clean_items_dataset_ok ON clean_items(dataset_id, status, record_id)",
-        "CREATE INDEX IF NOT EXISTS idx_clean_items_record_latest ON clean_items(record_id, id DESC)",
-        "CREATE INDEX IF NOT EXISTS idx_clean_attempts_item ON clean_attempts(item_id, id)",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS review_status TEXT NOT NULL DEFAULT ''",
-        "CREATE INDEX IF NOT EXISTS idx_clean_records_review ON clean_records(dataset_id, review_status, id)",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS final_prompt TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS final_response TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS prompt_len INTEGER NOT NULL DEFAULT -1",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS response_len INTEGER NOT NULL DEFAULT -1",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS published_sample_id INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS repair_kind TEXT NOT NULL DEFAULT ''",
-        """CREATE INDEX IF NOT EXISTS idx_clean_records_target ON clean_records(dataset_id)
-           WHERE (source_status='ready' AND missing_kind<>'') OR repair_kind<>''""",
-        "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS gen_mode TEXT NOT NULL DEFAULT 'auto'",
-        "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS augment_dimension TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS augment_label TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS augment_count INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE clean_jobs ADD COLUMN IF NOT EXISTS prompt_snapshot_json TEXT NOT NULL DEFAULT '{}'",
-        """CREATE TABLE IF NOT EXISTS gen_prompts (
-            id SERIAL PRIMARY KEY,
-            kind TEXT NOT NULL,
-            version TEXT NOT NULL,
-            content TEXT NOT NULL,
-            note TEXT NOT NULL DEFAULT '',
-            active INTEGER NOT NULL DEFAULT 0,
-            is_default INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_gen_prompts_kind ON gen_prompts(kind, active, id)",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS source_clean_record_id INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS text_version INTEGER NOT NULL DEFAULT 1",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS gen_kind TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS gen_model_id INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS gen_model_name TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS prompt_generated INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE clean_records ADD COLUMN IF NOT EXISTS response_generated INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE clean_items ADD COLUMN IF NOT EXISTS started_at TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_items ADD COLUMN IF NOT EXISTS finished_at TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE clean_items ADD COLUMN IF NOT EXISTS duration_ms INTEGER NOT NULL DEFAULT 0",
-        "UPDATE clean_items SET finished_at=updated_at WHERE COALESCE(finished_at,'')='' AND status IN ('ok','fail')",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS gen_kind TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS gen_model_id INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS gen_model_name TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS prompt_generated INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS response_generated INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS prompt_len INTEGER NOT NULL DEFAULT -1",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS response_len INTEGER NOT NULL DEFAULT -1",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS list_stats_json TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS preview_json TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE datasets ADD COLUMN IF NOT EXISTS compare_json TEXT NOT NULL DEFAULT ''",
-        """CREATE TABLE IF NOT EXISTS quality_findings (
-            id SERIAL PRIMARY KEY,
-            dataset_id INTEGER NOT NULL,
-            record_id INTEGER NOT NULL DEFAULT 0,
-            sample_key TEXT NOT NULL DEFAULT '',
-            finding_type TEXT NOT NULL,
-            side TEXT NOT NULL DEFAULT '',
-            detail TEXT NOT NULL DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'open',
-            created_at TEXT NOT NULL
-        )""",
-        """CREATE TABLE IF NOT EXISTS publish_events (
-            id SERIAL PRIMARY KEY,
-            dataset_id INTEGER NOT NULL,
-            sample_count INTEGER NOT NULL DEFAULT 0,
-            note TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_quality_findings_dataset ON quality_findings(dataset_id, status, id)",
-        "CREATE INDEX IF NOT EXISTS idx_publish_events_dataset ON publish_events(dataset_id, id)",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS model_snapshot_json TEXT NOT NULL DEFAULT '[]'",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS stats_json TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS stats_updated_at TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS gold_json TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS gold_updated_at TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS temperature DOUBLE PRECISION NOT NULL DEFAULT 0",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS max_tokens INTEGER NOT NULL DEFAULT 256",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS enable_thinking INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE jobs ADD COLUMN IF NOT EXISTS prompt_snapshot_json TEXT NOT NULL DEFAULT '{}'",
-        "ALTER TABLE prompts ADD COLUMN IF NOT EXISTS is_default INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE gen_prompts ADD COLUMN IF NOT EXISTS is_default INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE job_samples ADD COLUMN IF NOT EXISTS prompt_snapshot_json TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE results ADD COLUMN IF NOT EXISTS judge_label TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE results ADD COLUMN IF NOT EXISTS judge_status TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE results ADD COLUMN IF NOT EXISTS gold_label TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE results ADD COLUMN IF NOT EXISTS suggested_dimension TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE model_results ADD COLUMN IF NOT EXISTS suggested_dimension TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE job_samples ADD COLUMN IF NOT EXISTS prompt_ids_json TEXT NOT NULL DEFAULT ''",
-        """CREATE TABLE IF NOT EXISTS job_samples (
-            job_id INTEGER NOT NULL,
-            sample_id INTEGER NOT NULL,
-            dimension TEXT NOT NULL,
-            PRIMARY KEY (job_id, sample_id)
-        )""",
-        """CREATE TABLE IF NOT EXISTS job_units (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            sample_id INTEGER NOT NULL,
-            stage TEXT NOT NULL,
-            status TEXT NOT NULL DEFAULT 'pending',
-            UNIQUE(job_id, sample_id, stage)
-        )""",
-        """CREATE TABLE IF NOT EXISTS label_edits (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            sample_id INTEGER NOT NULL,
-            stage TEXT NOT NULL,
-            old_label TEXT NOT NULL DEFAULT '',
-            new_label TEXT NOT NULL DEFAULT '',
-            old_manual INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_job_units_job_status ON job_units(job_id, status, id)",
-        "CREATE INDEX IF NOT EXISTS idx_job_samples_job ON job_samples(job_id, sample_id)",
-        "CREATE INDEX IF NOT EXISTS idx_label_edits_job_sample ON label_edits(job_id, sample_id, stage)",
-        "CREATE INDEX IF NOT EXISTS idx_datasets_deleted ON datasets(deleted_at)",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS input_label_stale INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS output_label_stale INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS joint_label_stale INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE samples ADD COLUMN IF NOT EXISTS removed INTEGER NOT NULL DEFAULT 0",
-        "ALTER TABLE results ADD COLUMN IF NOT EXISTS text_version INTEGER NOT NULL DEFAULT 1",
-        "ALTER TABLE quality_findings ADD COLUMN IF NOT EXISTS text_hash TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE label_edits ADD COLUMN IF NOT EXISTS old_status TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE label_edits ADD COLUMN IF NOT EXISTS old_gold TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE label_edits ADD COLUMN IF NOT EXISTS old_error TEXT NOT NULL DEFAULT ''",
-        "ALTER TABLE label_edits ADD COLUMN IF NOT EXISTS old_text_version INTEGER NOT NULL DEFAULT 1",
-        "ALTER TABLE label_edits ADD COLUMN IF NOT EXISTS old_exists INTEGER NOT NULL DEFAULT 1",
-        """CREATE TABLE IF NOT EXISTS gold_checks (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            sample_id INTEGER NOT NULL,
-            stage TEXT NOT NULL,
-            dimension TEXT NOT NULL,
-            label TEXT NOT NULL,
-            verdict TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL,
-            UNIQUE(job_id, sample_id, stage)
-        )""",
-        """CREATE TABLE IF NOT EXISTS gold_confirms (
-            id SERIAL PRIMARY KEY,
-            job_id INTEGER NOT NULL,
-            dimension TEXT NOT NULL,
-            label TEXT NOT NULL,
-            checked INTEGER NOT NULL DEFAULT 0,
-            passed INTEGER NOT NULL DEFAULT 0,
-            threshold DOUBLE PRECISION NOT NULL DEFAULT 95,
-            count INTEGER NOT NULL DEFAULT 0,
-            created_at TEXT NOT NULL
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_results_sample_stage ON results(sample_id, stage)",
-        "CREATE INDEX IF NOT EXISTS idx_gold_confirms_job ON gold_confirms(job_id)",
-        """UPDATE results SET judge_label=label, judge_status=status
-           WHERE judge_label='' AND judge_status='' AND label!='' AND manual=0""",
-        """UPDATE results SET status='dimension_mismatch', judge_status='dimension_mismatch', gold_label=''
-           WHERE label='relabel'""",
-        """UPDATE model_results SET status='dimension_mismatch'
-           WHERE label='relabel' AND status='ok'""",
-        "UPDATE jobs SET stats_json='', gold_json=''",
-        "UPDATE results SET label='relabel' WHERE label='relable'",
-        "UPDATE results SET judge_label='relabel' WHERE judge_label='relable'",
-        "UPDATE results SET gold_label='' WHERE gold_label IN ('relable', 'relabel')",
-        """UPDATE results SET status='dimension_mismatch', judge_status='dimension_mismatch', gold_label=''
-           WHERE label='relabel'""",
-        """UPDATE model_results SET status='dimension_mismatch'
-           WHERE label='relabel' AND status='ok'""",
-        "UPDATE model_results SET label='relabel' WHERE label='relable'",
-        "UPDATE samples SET original_label='relabel' WHERE original_label='relable'",
-        "UPDATE samples SET input_label='relabel' WHERE input_label='relable'",
-        "UPDATE samples SET output_label='relabel' WHERE output_label='relable'",
-        "UPDATE samples SET joint_label='relabel' WHERE joint_label='relable'",
-        "UPDATE label_edits SET old_label='relabel' WHERE old_label='relable'",
-        "UPDATE label_edits SET new_label='relabel' WHERE new_label='relable'",
-        "UPDATE clean_records SET original_label='relabel' WHERE original_label='relable'",
-        "UPDATE clean_records SET label_id='relabel' WHERE label_id='relable'",
-        "UPDATE clean_records SET input_label='relabel' WHERE input_label='relable'",
-        "UPDATE clean_records SET output_label='relabel' WHERE output_label='relable'",
-        "UPDATE clean_records SET joint_label='relabel' WHERE joint_label='relable'",
-    ]
-    # 先建表、再加列，最后建索引和修数据，保证全新数据库也能初始化
-    order = ("CREATE TABLE", "ALTER TABLE")
-    statements.sort(key=lambda item: next((i for i, head in enumerate(order) if item.startswith(head)), len(order)))
-    for statement in statements:
-        conn.execute(statement)
-    conn.execute(
-        "UPDATE prompts SET content=replace(content, 'relable', 'relabel') WHERE content LIKE ?",
-        ("%relable%",),
-    )
-    conn.execute(
-        "UPDATE label_sets SET rules_json=replace(rules_json, 'relable', 'relabel') WHERE rules_json LIKE ?",
-        ("%relable%",),
-    )
-    if not had_stale:
-        mark_stale_labels(conn)
-    backfill_finding_hash(conn)
-    conn.execute(
-        """CREATE OR REPLACE FUNCTION samples_set_len() RETURNS trigger AS $$
-           BEGIN
-             NEW.prompt_len := char_length(btrim(COALESCE(NEW.prompt, '')));
-             NEW.response_len := char_length(btrim(COALESCE(NEW.response, '')));
-             RETURN NEW;
-           END;
-           $$ LANGUAGE plpgsql"""
-    )
-    conn.execute("DROP TRIGGER IF EXISTS samples_set_len ON samples")
-    conn.execute(
-        """CREATE TRIGGER samples_set_len
-           BEFORE INSERT OR UPDATE OF prompt, response ON samples
-           FOR EACH ROW EXECUTE FUNCTION samples_set_len()"""
-    )
-    conn.execute(
-        """UPDATE clean_records
-           SET prompt_len=char_length(COALESCE(prompt, '')),
-               response_len=char_length(COALESCE(response, ''))
-           WHERE prompt_len<0 OR response_len<0"""
-    )
-    for row in conn.execute("SELECT id, extra_json FROM models").fetchall():
-        cleaned = clean_model_extra(row["extra_json"] or "{}")
-        if cleaned != (row["extra_json"] or "{}"):
-            conn.execute("UPDATE models SET extra_json=? WHERE id=?", (cleaned, row["id"]))
-    conn.commit()
 
 
 def backfill_job_scope(conn: Connection) -> None:
@@ -950,6 +503,7 @@ def row_dict(row: dict | None) -> dict | None:
 
 def mask_model(row: dict) -> dict:
     item = dict(row)
+    item.update(model_config(row))
     key = item.get("api_key") or ""
     item["api_key_set"] = bool(key)
     item["api_key"] = ("*" * 8 + key[-4:]) if len(key) > 4 else ("*" * len(key))
@@ -1232,12 +786,9 @@ def prepare_job_scope(conn: Connection, job: dict, rebuild_units: bool = False) 
     if sample_ids:
         sql += " AND id IN (" + ", ".join(["?"] * len(sample_ids)) + ")"
         args.extend(sample_ids)
-    last_id = 0
+    selected = conn.stream(sql+" ORDER BY id", args)
     modes = parse_modes(job["stage"])
-    while True:
-        rows = conn.execute(sql + " AND id>? ORDER BY id LIMIT 500", [*args, last_id]).fetchall()
-        if not rows:
-            break
+    while rows := list(islice(selected,500)):
         sample_rows = []
         unit_rows = []
         for row in rows:
@@ -1246,18 +797,17 @@ def prepare_job_scope(conn: Connection, job: dict, rebuild_units: bool = False) 
             for stage in stages_for_sample(modes, sample):
                 unit_rows.append((job_id, row["id"], stage, "pending"))
         if sample_rows:
-            conn.executemany(
+            conn.insert_many(
                 """INSERT INTO job_samples(job_id, sample_id, dimension) VALUES (?, ?, ?)
                    ON CONFLICT (job_id, sample_id) DO NOTHING""",
                 sample_rows,
             )
         if unit_rows and rebuild_units:
-            conn.executemany(
+            conn.insert_many(
                 """INSERT INTO job_units(job_id, sample_id, stage, status) VALUES (?, ?, ?, ?)
                    ON CONFLICT (job_id, sample_id, stage) DO NOTHING""",
                 unit_rows,
             )
-        last_id = rows[-1]["id"]
     if rebuild_units:
         conn.execute(
             """UPDATE job_units SET status=CASE
@@ -1276,8 +826,9 @@ def snapshot_models(conn: Connection, model_ids: list[int]) -> str:
     items = []
     for model_id in model_ids:
         row = conn.execute("SELECT * FROM models WHERE id=?", (model_id,)).fetchone()
-        if row:
-            items.append(dict(row))
+        if not row:
+            raise ValueError("所选模型已删除，请重新选择模型")
+        items.append(model_config(row))
     return json.dumps(items, ensure_ascii=False)
 
 
@@ -1287,7 +838,13 @@ def load_job_models(conn: Connection, job: dict) -> list[dict]:
     except json.JSONDecodeError:
         snapshot = []
     if snapshot:
-        return snapshot
+        models = []
+        for saved in snapshot:
+            current = conn.execute("SELECT base_url, api_key FROM models WHERE id=?", (saved["id"],)).fetchone()
+            if not current or current["base_url"] != saved["base_url"]:
+                raise ValueError("模型已删除或服务地址已更改，请确认模型配置后新建任务")
+            models.append(dict(model_config(saved), api_key=current["api_key"]))
+        return models
     models = []
     for model_id in parse_model_ids(job):
         row = conn.execute("SELECT * FROM models WHERE id=?", (model_id,)).fetchone()
@@ -1331,6 +888,7 @@ def judge_votes(votes: list[dict]) -> tuple[str, str, str]:
 
 def apply_label_job_params(model: dict, job: dict) -> dict:
     item = dict(model)
+    item["_job_id"] = job["id"]
     item["temperature"] = float(job.get("temperature") if job.get("temperature") is not None else 0)
     item["max_tokens"] = max(16, int(job.get("max_tokens") or 256))
     item["enable_thinking"] = 1 if int(job.get("enable_thinking") or 0) else 0
@@ -1366,12 +924,13 @@ def call_model_once(model: dict, system_prompt: str, user_text: str) -> str:
             headers["Authorization"] = f"Bearer {model['api_key']}"
         req = urllib.request.Request(model["base_url"], data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                payload = json.loads(resp.read().decode("utf-8"))
+            payload = request_json(req, timeout, model, "label" if "_job_id" in model else "probe")
             last_error = None
             break
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            if model.get("api_key"):
+                detail = detail.replace(model["api_key"], "[已隐藏]")
             error = RuntimeError(f"HTTP {exc.code}: {detail[:500]}")
             error.http_status = exc.code  # type: ignore[attr-defined]
             last_error = error
@@ -1443,8 +1002,16 @@ def read_json(handler: BaseHTTPRequestHandler) -> dict:
 
 
 def send_json(handler: BaseHTTPRequestHandler, payload, status: int = 200) -> None:
+    # GET payloads are fully materialized. Slow downloads must not hold pool slots.
+    reading = getattr(handler, "read_conn", None) is not None
+    if reading:
+        handler.release_read()
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
+    if reading:
+        wait_ms = 1000*(handler.read_acquired-handler.read_start)
+        work_ms = 1000*(time.monotonic()-handler.read_acquired)
+        handler.send_header("Server-Timing", f"pool;dur={wait_ms:.2f}, app;dur={work_ms:.2f}")
     handler.send_header("Content-Type", "application/json; charset=utf-8")
     handler.send_header("Content-Length", str(len(body)))
     handler.end_headers()
@@ -1621,7 +1188,7 @@ def import_samples(
             progress["rejected"] = rejected
             progress["skipped"] = skipped
         if len(batch) >= 500:
-            conn.executemany(
+            conn.insert_many(
                 """INSERT INTO samples(dataset_id, sample_key, dimension, prompt, response, original_label, input_label, output_label, joint_label, source, sample_stage, created_at)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 batch,
@@ -1631,7 +1198,7 @@ def import_samples(
         if limit > 0 and inserted >= limit:
             break
     if batch:
-        conn.executemany(
+        conn.insert_many(
             """INSERT INTO samples(dataset_id, sample_key, dimension, prompt, response, original_label, input_label, output_label, joint_label, source, sample_stage, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             batch,
@@ -1684,72 +1251,25 @@ def estimate_import_total(filename: str, raw: bytes | None = None, path: Path | 
     return lines
 
 
-def start_import_job(
-    dataset_name: str,
-    rows_factory,
-    note: str = "",
-    limit: int = 0,
-    dimension: str = "",
-    total: int = 0,
-) -> int:
-    global IMPORT_SEQ
-    with IMPORT_LOCK:
-        IMPORT_SEQ += 1
-        import_id = IMPORT_SEQ
-        IMPORTS[import_id] = {
-            "id": import_id,
-            "status": "running",
-            "processed": 0,
-            "total": total,
-            "inserted": 0,
-            "rejected": 0,
-            "skipped": 0,
-            "error": "",
-            "result": None,
-        }
+def save_upload(stream, path, remaining):
+    try:
+        with path.open("wb") as output:
+            while remaining:
+                chunk = stream.read(min(remaining, 1024 * 1024))
+                if not chunk:
+                    raise ValueError("上传中断，文件不完整")
+                output.write(chunk)
+                remaining -= len(chunk)
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
-    def runner() -> None:
-        conn = connect()
-        progress = IMPORTS[import_id]
-        try:
-            result = import_samples(
-                conn,
-                dataset_name,
-                rows_factory(),
-                note=note,
-                limit=limit,
-                dimension=dimension,
-                progress=progress,
-            )
-            if result["inserted"] == 0:
-                conn.execute("DELETE FROM samples WHERE dataset_id=?", (result["dataset_id"],))
-                conn.execute("DELETE FROM datasets WHERE id=?", (result["dataset_id"],))
-                conn.commit()
-                detail = "；".join(
-                    f"{IMPORT_REASONS.get(key, key)} {count} 条" for key, count in (result.get("reasons") or {}).items()
-                )
-                raise ValueError("没有导入任何样本。" + (detail or "请确认文件包含 dimension，以及 prompt 或 response。"))
-            progress["status"] = "done"
-            progress["result"] = result
-            progress["inserted"] = result["inserted"]
-            progress["rejected"] = result["rejected"]
-            progress["skipped"] = result["skipped"]
-            if progress["total"] < progress["processed"]:
-                progress["total"] = progress["processed"]
-        except Exception as exc:
-            conn.rollback()
-            dataset_id = progress.get("dataset_id")
-            if dataset_id:
-                conn.execute("DELETE FROM samples WHERE dataset_id=?", (dataset_id,))
-                conn.execute("DELETE FROM datasets WHERE id=? AND import_status='importing'", (dataset_id,))
-                conn.commit()
-            progress["status"] = "failed"
-            progress["error"] = str(exc)
-        finally:
-            conn.close()
 
-    threading.Thread(target=runner, daemon=True).start()
-    return import_id
+def queue_import(conn, kind, name, path, limit, dimension):
+    stat = path.stat()
+    return data_worker.enqueue(conn, kind, name, path=str(path), size=stat.st_size,
+                               mtime=stat.st_mtime_ns, limit=limit, dimension=dimension,
+                               total=0)
 
 
 def decode_bytes(raw: bytes) -> str:
@@ -1810,10 +1330,11 @@ def iter_upload(filename: str, raw: bytes):
 
 
 def detect_encoding(path: Path) -> str:
-    raw = path.read_bytes()[:65536]
+    with path.open("rb") as stream:
+        raw = stream.read(65536)
     for encoding in ("utf-8-sig", "utf-8", "gb18030", "gbk"):
         try:
-            raw.decode(encoding)
+            codecs.getincrementaldecoder(encoding)().decode(raw, final=len(raw)<65536)
             return encoding
         except UnicodeDecodeError:
             continue
@@ -1857,7 +1378,7 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
             raise RuntimeError("没有可用的打标模型")
         joint = (job["judge_mode"] if "judge_mode" in job.keys() else "single") == "joint" and len(models) > 1
         model = models[0]
-        rules = active_label_rules(conn, job["label_set_id"])
+        rules = json.loads(job["rules_snapshot_json"])
         prompt_ids = json.loads(job["prompt_ids_json"])
         try:
             prompt_snapshot = json.loads(job.get("prompt_snapshot_json") or "{}")
@@ -1871,7 +1392,6 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
                 continue
             row = conn.execute("SELECT content FROM prompts WHERE id=?", (prompt_id,)).fetchone()
             prompt_text[key] = row["content"] if row else ""
-        prepare_job_scope(conn, dict(job), rebuild_units=True)
         if only_units is not None:
             conn.execute("UPDATE job_units SET status='pending' WHERE job_id=? AND status='running'", (job_id,))
             for sample_id, stage in only_units:
@@ -1953,7 +1473,7 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
                 return {"sample_id": sample["id"], "stage": stage, "label": "", "sub": "", "quote": "", "raw": "", "error": "QR 打标缺少输入文本", "votes": []}
             user_text = build_user_message(stage, sample["prompt"], sample["response"])
             if not joint:
-                vote = label_once(model, sample, stage, system_prompt, user_text)
+                vote = LABEL_CALLS.submit(label_once, model, sample, stage, system_prompt, user_text).result()
                 return {
                     "sample_id": sample["id"],
                     "stage": stage,
@@ -1987,8 +1507,7 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
             kept_ids = {int(item["model_id"]) for item in kept_votes}
             retry_models = [item for item in models if int(item["id"]) not in kept_ids]
             if retry_models:
-                with ThreadPoolExecutor(max_workers=len(retry_models)) as model_pool:
-                    votes = kept_votes + list(model_pool.map(vote_model, retry_models))
+                votes = kept_votes + list(LABEL_CALLS.map(vote_model, retry_models))
             else:
                 votes = kept_votes
             label, status, error = judge_votes(votes)
@@ -2038,30 +1557,37 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
 
             def claim_units(limit: int) -> list[tuple[dict, str]]:
                 rows = conn.execute(
-                    """SELECT u.sample_id, u.stage, s.prompt, s.response, s.text_version,
-                              COALESCE(js.dimension, s.dimension) AS dimension
-                       FROM job_units u
-                       JOIN samples s ON s.id=u.sample_id
+                    """WITH picked AS (
+                         SELECT id FROM job_units WHERE job_id=? AND status='pending'
+                         ORDER BY id LIMIT ? FOR UPDATE SKIP LOCKED
+                       ), claimed AS (
+                         UPDATE job_units SET status='running' FROM picked
+                         WHERE job_units.id=picked.id RETURNING job_units.*
+                       )
+                       SELECT u.sample_id,u.stage,s.prompt,s.response,s.text_version,
+                              COALESCE(js.dimension,s.dimension) AS dimension,
+                              js.prompt_ids_json,js.prompt_snapshot_json
+                       FROM claimed u JOIN samples s ON s.id=u.sample_id
                        LEFT JOIN job_samples js ON js.job_id=u.job_id AND js.sample_id=u.sample_id
-                       WHERE u.job_id=? AND u.status='pending'
-                       ORDER BY u.id LIMIT ?""",
+                       ORDER BY u.id""",
                     (job_id, limit),
                 ).fetchall()
                 claimed = []
                 model_names = {int(item["id"]): item.get("name") or str(item["id"]) for item in models}
+                previous = {}
+                if keep_ok and joint and rows:
+                    votes = conn.execute(
+                        """SELECT sample_id,stage,text_version,model_id,label,sub,quote,raw,status,suggested_dimension
+                           FROM model_results WHERE job_id=? AND sample_id=ANY(?)
+                             AND status IN ('ok','dimension_mismatch') AND label<>''""",
+                        (job_id,[r["sample_id"] for r in rows])).fetchall()
+                    for vote in votes:
+                        key = vote["sample_id"], vote["stage"], vote["text_version"]
+                        previous.setdefault(key,[]).append(vote)
                 for row in rows:
-                    conn.execute(
-                        "UPDATE job_units SET status='running' WHERE job_id=? AND sample_id=? AND stage=? AND status='pending'",
-                        (job_id, row["sample_id"], row["stage"]),
-                    )
                     kept_votes = []
-                    if keep_ok and joint:
-                        kept_rows = conn.execute(
-                            """SELECT model_id, label, sub, quote, raw, status, error, suggested_dimension
-                               FROM model_results
-                               WHERE job_id=? AND sample_id=? AND stage=? AND status IN ('ok', 'dimension_mismatch') AND label!=''""",
-                            (job_id, row["sample_id"], row["stage"]),
-                        ).fetchall()
+                    kept_rows = previous.get((row["sample_id"],row["stage"],row["text_version"]))
+                    if kept_rows:
                         kept_votes = [
                             {
                                 "model_id": item["model_id"],
@@ -2077,17 +1603,13 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
                             for item in kept_rows
                         ]
                     prompt_map = {}
-                    override = conn.execute(
-                        "SELECT prompt_ids_json, prompt_snapshot_json FROM job_samples WHERE job_id=? AND sample_id=?",
-                        (job_id, row["sample_id"]),
-                    ).fetchone()
-                    if override and (override["prompt_ids_json"] or override.get("prompt_snapshot_json")):
+                    if row["prompt_ids_json"] or row["prompt_snapshot_json"]:
                         try:
-                            override_ids = json.loads(override["prompt_ids_json"] or "{}")
+                            override_ids = json.loads(row["prompt_ids_json"] or "{}")
                         except json.JSONDecodeError:
                             override_ids = {}
                         try:
-                            override_snap = json.loads(override.get("prompt_snapshot_json") or "{}")
+                            override_snap = json.loads(row.get("prompt_snapshot_json") or "{}")
                         except json.JSONDecodeError:
                             override_snap = {}
                         for item_stage in STAGES:
@@ -2181,12 +1703,12 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
                     continue
                 for vote in votes:
                     conn.execute(
-                        """INSERT INTO model_results(job_id, sample_id, stage, model_id, label, sub, quote, raw, status, error, suggested_dimension, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """INSERT INTO model_results(job_id, sample_id, stage, model_id, label, sub, quote, raw, status, error, suggested_dimension, text_version, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                            ON CONFLICT (job_id, sample_id, stage, model_id) DO UPDATE SET
                              label=EXCLUDED.label, sub=EXCLUDED.sub, quote=EXCLUDED.quote, raw=EXCLUDED.raw,
                              status=EXCLUDED.status, error=EXCLUDED.error, suggested_dimension=EXCLUDED.suggested_dimension,
-                             created_at=EXCLUDED.created_at""",
+                             text_version=EXCLUDED.text_version, created_at=EXCLUDED.created_at""",
                         (
                             job_id,
                             sample_id,
@@ -2199,6 +1721,7 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
                             vote.get("status") or "failed",
                             vote.get("error") or "",
                             vote.get("suggested_dimension") or "",
+                            text_version,
                             now(),
                         ),
                     )
@@ -2265,6 +1788,15 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
             RUNNING.pop(job_id, None)
 
 
+class ThreadingHTTPServer(BaseHTTPServer):
+    # Parallel requests from multiple tabs should not overflow the default backlog of five.
+    request_queue_size = 128
+
+    def __init__(self, *args, **kwargs):
+        self.clean_list_lock = threading.Lock()
+        super().__init__(*args, **kwargs)
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -2281,6 +1813,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Connection", "close")
         self.end_headers()
         return False
+
+    def release_read(self):
+        if self.read_conn is not None:
+            conn, self.read_conn = self.read_conn, None
+            conn.close()
 
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
@@ -2301,19 +1838,54 @@ class Handler(BaseHTTPRequestHandler):
             ip = lan_ip()
             send_json(self, {"lan": f"{ip}:{PORT}" if ip else "", "protected": bool(ACCESS_PASSWORD)})
             return
-        conn = connect()
+        self.read_start = time.monotonic()
         try:
+            self.read_conn = conn = connect()
+        except TimeoutError:
+            send_json(self, {"error":"数据库繁忙，请稍后重试"}, 503)
+            return
+        self.read_acquired = time.monotonic()
+        try:
+            if path == "/api/operations":
+                if query.get("view") == ["live"]:
+                    send_json(self, live_operations(conn,self.server))
+                else:
+                    send_json(self, {"tasks": data_worker.recent(conn), "usage": model_usage.summary(conn)})
+                return
+            if path == "/api/versions":
+                send_json(self, dataset_versions.history(conn, int(query["dataset_id"][0])))
+                return
+            if path == "/api/versions/compare":
+                send_json(self, dataset_versions.compare(conn, int(query["a"][0]), int(query["b"][0])))
+                return
+            if path == "/api/versions/export":
+                version_id = int(query["id"][0])
+                if not conn.execute("SELECT 1 FROM dataset_versions WHERE id=?", (version_id,)).fetchone():
+                    send_json(self, {"error": "版本不存在"}, 404)
+                    return
+                send_stream(self, dataset_versions.export_rows(conn, version_id), "application/x-ndjson", f"version-{version_id}.jsonl")
+                return
             if path == "/api/overview":
-                send_json(self, overview_payload(conn))
+                if query.get("view") == ["dashboard"]:
+                    send_json(self, dashboard(conn, self.server))
+                else:
+                    send_json(self, overview_payload(conn))
                 return
             if path == "/api/clean/overview":
                 send_json(self, clean_overview(conn))
                 return
             if path == "/api/clean/datasets":
-                send_json(self, list_clean_datasets(conn))
+                if query.get("view") == ["summary"]:
+                    send_json(self, clean_list_summary(conn, self.server))
+                else:
+                    send_json(self, list_clean_datasets(conn))
+                return
+            if path == "/api/clean/jobs" and query.get("view") == ["progress"]:
+                rows = conn.execute("SELECT id,status,done,total,failed FROM clean_jobs ORDER BY id DESC").fetchall()
+                send_json(self, rows)
                 return
             if path == "/api/clean/jobs":
-                send_json(self, list_generation_jobs(conn))
+                send_json(self, list_generation_jobs(conn, summary=query.get("view") == ["summary"]))
                 return
             if path.startswith("/api/clean/jobs/") and path.endswith("/items"):
                 job_id = int(path.split("/")[4])
@@ -2352,7 +1924,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/clean/import-status":
                 import_id = int((query.get("id") or ["0"])[0])
-                item = CLEAN_IMPORTS.get(import_id)
+                item = data_worker.status(conn, import_id, True)
                 if not item:
                     send_json(self, {"error": "清洗导入任务不存在"}, 404)
                     return
@@ -2531,7 +2103,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/samples/import-status":
                 import_id = int((query.get("id") or ["0"])[0])
-                item = IMPORTS.get(import_id)
+                item = data_worker.status(conn, import_id, False)
                 if not item:
                     send_json(self, {"error": "导入任务不存在"}, 404)
                     return
@@ -2539,10 +2111,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/datasets/deleted":
                 rows = conn.execute(
-                    """SELECT d.*, COUNT(s.id) AS sample_count
-                       FROM datasets d LEFT JOIN samples s ON s.dataset_id=d.id AND s.removed=0
+                    """SELECT d.*, COALESCE(s.active,0) AS sample_count
+                       FROM datasets d LEFT JOIN sample_counts s ON s.dataset_id=d.id
                        WHERE d.deleted_at!=''
-                       GROUP BY d.id ORDER BY d.id DESC"""
+                       ORDER BY d.id DESC"""
                 ).fetchall()
                 send_json(self, [dict(row) for row in rows])
                 return
@@ -2551,10 +2123,10 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/datasets":
                 rows = conn.execute(
-                    """SELECT d.*, COUNT(s.id) AS sample_count
-                       FROM datasets d LEFT JOIN samples s ON s.dataset_id=d.id AND s.removed=0
+                    """SELECT d.*, COALESCE(s.active,0) AS sample_count
+                       FROM datasets d LEFT JOIN sample_counts s ON s.dataset_id=d.id
                        WHERE d.deleted_at=''
-                       GROUP BY d.id ORDER BY d.id DESC"""
+                       ORDER BY d.id DESC"""
                 ).fetchall()
                 payload = []
                 for row in rows:
@@ -2636,23 +2208,85 @@ class Handler(BaseHTTPRequestHandler):
                 if label:
                     sql += " AND (s.original_label=? OR s.input_label=? OR s.output_label=? OR s.joint_label=?)"
                     args.extend([label, label, label, label])
+                text_sql = ""
+                text_args = []
                 if keyword:
-                    sql += " AND (s.sample_key LIKE ? OR s.prompt LIKE ? OR s.response LIKE ?)"
-                    like = f"%{keyword}%"
-                    args.extend([like, like, like])
-                total = conn.execute(sql.replace("SELECT s.*", "SELECT COUNT(*)"), args).fetchone()[0]
-                sql += " ORDER BY s.id DESC LIMIT ? OFFSET ?"
-                args.extend([limit, offset])
-                send_json(self, {"total": total, "items": [dict(row) for row in conn.execute(sql, args).fetchall()]})
+                    text_sql = " AND (s.sample_key LIKE ? OR s.prompt LIKE ? OR s.response LIKE ?)"
+                    text_args = [f"%{keyword}%"] * 3
+                page = query.get("view") == ["page"]
+                before = int(query["before_id"][0]) if "before_id" in query else None
+                after = int(query["after_id"][0]) if "after_id" in query else None
+                if (before is not None and after is not None) or ((before is not None or after is not None) and offset):
+                    raise ValueError("游标和偏移量不能混用")
+                if limit < 0 or offset < 0:
+                    raise ValueError("分页参数无效")
+                filtered = dimension or stage or label or keyword or (query.get("stale") or [""])[0] == "1"
+                if not filtered:
+                    total = active_samples(conn, int(dataset_id) if dataset_id else None)
+                elif page:
+                    total = None
+                else:
+                    total = conn.execute(sql.replace("SELECT s.*", "SELECT COUNT(*)") + text_sql, args + text_args).fetchone()[0]
+                if query.get("view") == ["count"]:
+                    send_json(self, {"total":total})
+                    return
+                # Skip uncommitted inserts, also for filtered pages.
+                sql += """ AND s.id <= (SELECT max(c.high_id) FROM sample_counts c
+                          JOIN datasets visible ON visible.id=c.dataset_id
+                          WHERE visible.deleted_at='' AND c.active>0"""
+                if dataset_id:
+                    sql += " AND c.dataset_id=?"
+                    args.append(int(dataset_id))
+                sql += ")"
+                if before is not None:
+                    sql += " AND s.id<?"
+                    args.append(before)
+                if after is not None:
+                    sql += " AND s.id>?"
+                    args.append(after)
+                order = " ORDER BY s.id " + ("ASC" if after is not None else "DESC")
+                rows = []
+                if page and keyword and not offset:
+                    # Common terms often fill the page from a small ordered slice.
+                    # Keep the text predicate outside LIMIT to avoid broad GIN scans.
+                    rows = conn.execute(
+                        "SELECT s.* FROM (" + sql + order + " LIMIT ?) s WHERE true" + text_sql + order + " LIMIT ?",
+                        [*args, max(128, limit * 3), *text_args, limit + 1],
+                    ).fetchall()
+                if len(rows) < limit + 1:
+                    rows = conn.execute(sql + text_sql + order + " LIMIT ? OFFSET ?",
+                                        [*args, *text_args, limit + int(page), offset]).fetchall()
+                payload = {"total": total, "items": rows[:limit]}
+                if after is not None:
+                    payload["items"].reverse()
+                if page:
+                    payload["has_next"] = after is not None or len(rows)>limit
+                    payload["has_previous"] = len(rows)>limit if after is not None else bool(before or offset)
+                send_json(self, payload)
                 return
             if path.startswith("/api/samples/") and path.rsplit("/", 1)[-1].isdigit():
                 sample_id = int(path.rsplit("/", 1)[-1])
                 row = conn.execute("SELECT * FROM samples WHERE id=?", (sample_id,)).fetchone()
                 send_json(self, row_dict(row) or {"error": "not found"}, 200 if row else 404)
                 return
+            if path == "/api/samples/check":
+                train = int((query.get("train") or ["0"])[0])
+                test = int((query.get("test") or ["0"])[0])
+                report = check_datasets(conn, train, test)
+                report["profile"] = quality.profile(conn, train)
+                send_json(self, report)
+                return
+            if path == "/api/samples/deduplicated":
+                quality.prepare_export(conn, int(query["train"][0]), int(query["test"][0]))
+                send_stream(self, iter_samples_csv(conn, deduplicated=True), "text/csv; charset=utf-8", "train-filtered.csv")
+                return
             if path == "/api/samples/export":
                 dataset_id = (query.get("dataset_id") or [""])[0]
                 send_stream(self, iter_samples_csv(conn, int(dataset_id) if dataset_id else 0), "text/csv; charset=utf-8", "samples.csv")
+                return
+            if path == "/api/jobs" and query.get("view") == ["progress"]:
+                rows = conn.execute("SELECT id,dataset_id,status,done,total,failed,note FROM jobs ORDER BY id DESC").fetchall()
+                send_json(self, rows)
                 return
             if path == "/api/jobs":
                 rows = conn.execute(
@@ -2664,12 +2298,13 @@ class Handler(BaseHTTPRequestHandler):
                        ORDER BY j.id DESC"""
                 ).fetchall()
                 payload = []
+                names = {m["id"]: m["name"] for m in conn.execute("SELECT id,name FROM models").fetchall()}
                 for row in rows:
-                    item = enrich_job(conn, dict(row))
+                    item = enrich_job(conn, dict(row), names)
                     item.pop("prompt_snapshot_json", None)
                     item.pop("stats_json", None)
                     item.pop("gold_json", None)
-                    item.pop("model_snapshot_json", None)
+                    item.pop("rules_snapshot_json", None)
                     payload.append(item)
                 send_json(self, payload)
                 return
@@ -2919,13 +2554,39 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             send_json(self, {"error": str(exc)}, 400)
         finally:
-            conn.close()
+            self.release_read()
 
     def do_POST(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
-        conn = connect()
+        conn = None
         try:
+            if path in ("/api/samples/import", "/api/clean/import"):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length <= 0:
+                    raise ValueError("上传文件为空或缺少文件长度")
+                filename = unquote(self.headers.get("X-Filename") or "samples.csv")
+                dataset_name = unquote(self.headers.get("X-Dataset-Name") or "") or Path(filename).stem
+                limit = int(self.headers.get("X-Limit") or 0)
+                dimension = unquote(self.headers.get("X-Dimension") or "")
+                upload_dir = DATA / "uploads"
+                upload_dir.mkdir(parents=True, exist_ok=True)
+                saved = upload_dir / f"{uuid.uuid4().hex}-{Path(filename).name}"
+                save_upload(self.rfile, saved, length)
+                conn = connect()
+                import_id = queue_import(conn, "clean_import" if path == "/api/clean/import" else "import", dataset_name, saved, limit, dimension)
+                send_json(self, {"ok": True, "import_id": import_id})
+                return
+            conn = connect()
+            if path == "/api/operations/retry":
+                send_json(self, data_worker.retry(conn, int(read_json(self)["id"])))
+                return
+            if path == "/api/versions":
+                body = read_json(self)
+                version = dataset_versions.save_version(conn, int(body["dataset_id"]), body.get("note") or "")
+                conn.commit()
+                send_json(self, version)
+                return
             if path == "/api/models":
                 body = read_json(self)
                 conn.execute(
@@ -3087,70 +2748,14 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/backup":
                 send_json(self, backup_database())
                 return
-            if path == "/api/samples/import":
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length)
-                filename = unquote(self.headers.get("X-Filename") or "samples.csv")
-                dataset_name = unquote(self.headers.get("X-Dataset-Name") or "") or Path(filename).stem
-                limit = int(self.headers.get("X-Limit") or 0)
-                dimension = unquote(self.headers.get("X-Dimension") or "")
-                upload_dir = DATA / "uploads"
-                upload_dir.mkdir(parents=True, exist_ok=True)
-                saved = upload_dir / f"{int(time.time() * 1000)}-{Path(filename).name}"
-                saved.write_bytes(raw)
-                import_id = start_import_job(
-                    dataset_name,
-                    lambda: iter_path(saved),
-                    note=str(saved),
-                    limit=limit,
-                    dimension=dimension,
-                    total=estimate_import_total(saved.name, path=saved),
-                )
-                send_json(self, {"ok": True, "import_id": import_id})
-                return
-            if path == "/api/clean/import":
-                length = int(self.headers.get("Content-Length") or 0)
-                raw = self.rfile.read(length)
-                filename = unquote(self.headers.get("X-Filename") or "samples.csv")
-                dataset_name = unquote(self.headers.get("X-Dataset-Name") or "") or Path(filename).stem
-                limit = int(self.headers.get("X-Limit") or 0)
-                dimension = unquote(self.headers.get("X-Dimension") or "")
-                upload_dir = DATA / "uploads"
-                upload_dir.mkdir(parents=True, exist_ok=True)
-                saved = upload_dir / f"{int(time.time() * 1000)}-{Path(filename).name}"
-                saved.write_bytes(raw)
-                import_id = start_clean_import(
-                    dataset_name,
-                    lambda: iter_path(saved),
-                    DIM_MAP,
-                    DIM_ALIAS,
-                    now,
-                    note=str(saved),
-                    limit=limit,
-                    dimension=dimension,
-                    total=estimate_import_total(saved.name, path=saved),
-                    check_headers=check_sample_headers,
-                )
-                send_json(self, {"ok": True, "import_id": import_id})
-                return
             if path == "/api/clean/import-path":
                 body = read_json(self)
                 src = Path(body.get("path") or "")
                 if not src.exists() or not src.is_file():
                     send_json(self, {"error": "文件不存在"}, 400)
                     return
-                import_id = start_clean_import(
-                    body.get("name") or src.stem,
-                    lambda: iter_path(src),
-                    DIM_MAP,
-                    DIM_ALIAS,
-                    now,
-                    note=str(src),
-                    limit=int(body.get("limit") or 0),
-                    dimension=body.get("dimension") or "",
-                    total=estimate_import_total(src.name, path=src),
-                    check_headers=check_sample_headers,
-                )
+                import_id = queue_import(conn, "clean_import", body.get("name") or src.stem, src,
+                                         int(body.get("limit") or 0), body.get("dimension") or "")
                 send_json(self, {"ok": True, "import_id": import_id})
                 return
             if path.startswith("/api/clean/datasets/") and path.endswith("/scan"):
@@ -3170,7 +2775,7 @@ class Handler(BaseHTTPRequestHandler):
                     previous = json.loads(dataset.get("scan_json") or "{}")
                 except json.JSONDecodeError:
                     previous = {}
-                scan_id = start_clean_scan(dataset_id, int(previous.get("rejected") or 0), now)
+                scan_id = data_worker.enqueue(conn, "scan", "", dataset_id, rejected=int(previous.get("rejected") or 0))
                 send_json(self, {"ok": True, "scan_id": scan_id, "dataset_id": dataset_id})
                 return
             if path == "/api/clean/jobs":
@@ -3211,7 +2816,7 @@ class Handler(BaseHTTPRequestHandler):
                     previous = json.loads(dataset.get("scan_json") or "{}")
                 except json.JSONDecodeError:
                     previous = {}
-                scan_id = start_clean_scan(dataset_id, int(previous.get("rejected") or 0), now)
+                scan_id = data_worker.enqueue(conn, "scan", "", dataset_id, rejected=int(previous.get("rejected") or 0))
                 send_json(self, {"ok": True, "scan_id": scan_id, "dataset_id": dataset_id})
                 return
             if path.startswith("/api/clean/records/") and path.endswith("/review"):
@@ -3243,21 +2848,12 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path.startswith("/api/clean/datasets/") and path.endswith("/pass-audit"):
                 dataset_id = int(path.split("/")[4])
-                scan_id = start_clean_progress_job(
-                    dataset_id,
-                    "pass",
-                    lambda job_conn, progress: pass_audit(job_conn, dataset_id, progress),
-                )
+                scan_id = data_worker.enqueue(conn, "pass", "", dataset_id)
                 send_json(self, {"ok": True, "scan_id": scan_id, "dataset_id": dataset_id})
                 return
             if path.startswith("/api/clean/datasets/") and path.endswith("/publish"):
                 dataset_id = int(path.split("/")[4])
-                stamp = now()
-                scan_id = start_clean_progress_job(
-                    dataset_id,
-                    "publish",
-                    lambda job_conn, progress: publish_dataset(job_conn, dataset_id, stamp, progress),
-                )
+                scan_id = data_worker.enqueue(conn, "publish", "", dataset_id)
                 send_json(self, {"ok": True, "scan_id": scan_id, "dataset_id": dataset_id})
                 return
             if path.startswith("/api/clean/datasets/") and path.endswith("/import-checkpoint"):
@@ -3272,14 +2868,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not src.exists() or not src.is_file():
                     send_json(self, {"error": "文件不存在"}, 400)
                     return
-                import_id = start_import_job(
-                    body.get("name") or src.stem,
-                    lambda: iter_path(src),
-                    note=str(src),
-                    limit=int(body.get("limit") or 0),
-                    dimension=body.get("dimension") or "",
-                    total=estimate_import_total(src.name, path=src),
-                )
+                import_id = queue_import(conn, "import", body.get("name") or src.stem, src,
+                                         int(body.get("limit") or 0), body.get("dimension") or "")
                 send_json(self, {"ok": True, "import_id": import_id})
                 return
             if path == "/api/jobs":
@@ -3350,8 +2940,8 @@ class Handler(BaseHTTPRequestHandler):
                     conn,
                     """INSERT INTO jobs(name, dataset_id, model_id, model_ids_json, judge_mode, label_set_id, stage, dimensions_json, prompt_ids_json,
                        status, workers, sample_limit, sample_mode, sample_seed, sample_ids_json, note, created_at, model_snapshot_json,
-                       temperature, max_tokens, enable_thinking, prompt_snapshot_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       temperature, max_tokens, enable_thinking, prompt_snapshot_json, rules_snapshot_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         body.get("name") or f"打标任务 {now()}",
                         dataset_id,
@@ -3374,6 +2964,7 @@ class Handler(BaseHTTPRequestHandler):
                         max_tokens,
                         enable_thinking,
                         json.dumps(snapshot_prompt_map(conn, prompt_ids), ensure_ascii=False),
+                        json.dumps(active_label_rules(conn, label_set_id), ensure_ascii=False),
                     ),
                 )
                 job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
@@ -3467,7 +3058,7 @@ class Handler(BaseHTTPRequestHandler):
                 if job["status"] in ("queued", "running", "pausing"):
                     send_json(self, {"error": "任务尚未结束，不能人工调整"}, 400)
                     return
-                rules = active_label_rules(conn, job["label_set_id"])
+                rules = json.loads(job["rules_snapshot_json"])
                 dimension = job_dimension(conn, job_id, dict(sample))
                 allowed = {normalize_label(item) for item in (rules.get(dimension) or DIM_MAP[dimension][3])}
                 updates = {
@@ -3685,8 +3276,8 @@ class Handler(BaseHTTPRequestHandler):
                     conn,
                     """INSERT INTO jobs(name, dataset_id, model_id, model_ids_json, judge_mode, label_set_id, stage, dimensions_json, prompt_ids_json,
                        status, workers, sample_limit, sample_mode, sample_seed, sample_ids_json, note, created_at, model_snapshot_json,
-                       temperature, max_tokens, enable_thinking, prompt_snapshot_json)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       temperature, max_tokens, enable_thinking, prompt_snapshot_json, rules_snapshot_json)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         f"{job['name']} 复制",
                         job["dataset_id"],
@@ -3709,6 +3300,7 @@ class Handler(BaseHTTPRequestHandler):
                         int(job.get("max_tokens") or 256),
                         1 if int(job.get("enable_thinking") or 0) else 0,
                         json.dumps(snapshot_prompt_map(conn, prompt_ids), ensure_ascii=False),
+                        json.dumps(active_label_rules(conn, job["label_set_id"]), ensure_ascii=False),
                     ),
                 )
                 copied = conn.execute("SELECT * FROM jobs WHERE id=?", (new_id,)).fetchone()
@@ -3741,7 +3333,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as exc:
             send_json(self, {"error": str(exc)}, 400)
         finally:
-            conn.close()
+            if conn is not None:
+                conn.close()
 
     def do_PUT(self) -> None:
         parsed = urlparse(self.path)
@@ -3756,7 +3349,9 @@ class Handler(BaseHTTPRequestHandler):
                     send_json(self, {"error": "模型不存在"}, 404)
                     return
                 api_key = body.get("api_key")
-                if api_key is None or str(api_key).startswith("*"):
+                if not api_key or str(api_key).startswith("*"):
+                    if current["api_key"] and (body.get("base_url") or current["base_url"]) != current["base_url"]:
+                        raise ValueError("修改服务地址时请重新填写 API Key")
                     api_key = current["api_key"]
                 conn.execute(
                     """UPDATE models SET name=?, base_url=?, api_key=?, model_id=?,
@@ -3794,7 +3389,7 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/datasets/"):
                 dataset_id = int(path.rsplit("/", 1)[-1])
                 jobs = conn.execute("SELECT COUNT(*) FROM jobs WHERE dataset_id=?", (dataset_id,)).fetchone()[0]
-                if jobs:
+                if jobs or conn.execute("SELECT 1 FROM dataset_versions WHERE dataset_id=?", (dataset_id,)).fetchone():
                     conn.execute(
                         "UPDATE datasets SET deleted_at=? WHERE id=?",
                         (now(), dataset_id),
@@ -3894,12 +3489,14 @@ def csv_chunk(row: list) -> bytes:
     return buf.getvalue().encode("utf-8")
 
 
-def iter_samples_csv(conn: Connection, dataset_id: int = 0):
+def iter_samples_csv(conn: Connection, dataset_id: int = 0, *, deduplicated=False):
     yield "\ufeff".encode("utf-8")
     yield csv_chunk(["id", "dataset_id", "sample_key", "dimension", "sample_stage", "prompt", "response", "输入标签", "输出标签", "联合标签", "source", "生成部分", "生成模型", "输入是否生成", "输出是否生成", "待复核标签"])
     last_id = 0
     while True:
-        if dataset_id:
+        if deduplicated:
+            rows = conn.execute("SELECT * FROM deduplicated WHERE id>? ORDER BY id LIMIT 500", (last_id,)).fetchall()
+        elif dataset_id:
             rows = conn.execute(
                 "SELECT * FROM samples WHERE dataset_id=? AND removed=0 AND id>? ORDER BY id LIMIT 500",
                 (dataset_id, last_id),
@@ -4072,38 +3669,6 @@ def job_eval(conn: Connection, job_id: int) -> dict:
     }
 
 
-def compare_jobs(conn: Connection, left_id: int, right_id: int) -> dict:
-    if not left_id or not right_id:
-        raise ValueError("请选择两个任务")
-    rows = conn.execute(
-        """SELECT a.sample_id, a.stage, a.label AS left_label, b.label AS right_label, a.status AS left_status, b.status AS right_status
-           FROM results a JOIN results b ON a.sample_id=b.sample_id AND a.stage=b.stage
-           WHERE a.job_id=? AND b.job_id=? AND a.label!=b.label
-           ORDER BY a.sample_id, a.stage
-           LIMIT 500""",
-        (left_id, right_id),
-    ).fetchall()
-    summary = conn.execute(
-        """SELECT COUNT(*) AS compared,
-                  SUM(CASE WHEN a.label=b.label THEN 1 ELSE 0 END) AS same,
-                  SUM(CASE WHEN a.label!=b.label THEN 1 ELSE 0 END) AS changed
-           FROM results a JOIN results b ON a.sample_id=b.sample_id AND a.stage=b.stage
-           WHERE a.job_id=? AND b.job_id=?""",
-        (left_id, right_id),
-    ).fetchone()
-    compared = summary["compared"] or 0
-    same = summary["same"] or 0
-    return {
-        "left_id": left_id,
-        "right_id": right_id,
-        "compared": compared,
-        "same": same,
-        "changed": summary["changed"] or 0,
-        "same_rate": round(same * 100 / compared, 1) if compared else 0,
-        "diffs": [dict(row) for row in rows],
-    }
-
-
 def samples_csv(rows) -> bytes:
     buf = io.StringIO()
     writer = csv.writer(buf)
@@ -4148,7 +3713,7 @@ def job_is_live(status: str) -> bool:
 
 def cached_gold_overview(conn: Connection, job_id: int) -> dict:
     row = conn.execute(
-        "SELECT status, gold_json, gold_updated_at FROM jobs WHERE id=?",
+        "SELECT xmin::text AS version, status, gold_json, gold_updated_at FROM jobs WHERE id=?",
         (job_id,),
     ).fetchone()
     if row and row["gold_json"] and (not job_is_live(row["status"]) or cache_fresh(row["gold_updated_at"])):
@@ -4160,8 +3725,9 @@ def cached_gold_overview(conn: Connection, job_id: int) -> dict:
             pass
     payload = gold_overview(conn, job_id)
     conn.execute(
-        "UPDATE jobs SET gold_json=?, gold_updated_at=? WHERE id=?",
-        (json.dumps(payload, ensure_ascii=False), now(), job_id),
+        """UPDATE jobs SET gold_json=?, gold_updated_at=?
+           WHERE id IN (SELECT id FROM jobs WHERE id=? AND xmin::text=? FOR UPDATE SKIP LOCKED)""",
+        (json.dumps(payload, ensure_ascii=False), now(), job_id, row["version"] if row else None),
     )
     conn.commit()
     return payload
@@ -4247,7 +3813,7 @@ def job_result_page(conn: Connection, job_id: int, limit: int, offset: int) -> t
 
 def job_stats(conn: Connection, job_id: int) -> dict:
     cached = conn.execute(
-        "SELECT status, stats_json, stats_updated_at, done FROM jobs WHERE id=?",
+        "SELECT xmin::text AS version, status, stats_json, stats_updated_at, done FROM jobs WHERE id=?",
         (job_id,),
     ).fetchone()
     if cached and cached["stats_json"]:
@@ -4350,8 +3916,9 @@ def job_stats(conn: Connection, job_id: int) -> dict:
         "done_mark": cached["done"] if cached else 0,
     }
     conn.execute(
-        "UPDATE jobs SET stats_json=?, stats_updated_at=? WHERE id=?",
-        (json.dumps(payload, ensure_ascii=False), now(), job_id),
+        """UPDATE jobs SET stats_json=?, stats_updated_at=?
+           WHERE id IN (SELECT id FROM jobs WHERE id=? AND xmin::text=? FOR UPDATE SKIP LOCKED)""",
+        (json.dumps(payload, ensure_ascii=False), now(), job_id, cached["version"] if cached else None),
     )
     conn.commit()
     return payload
@@ -4463,9 +4030,7 @@ def job_prompt_summary(conn: Connection, job: dict) -> dict:
     }
 
 
-def queue_summary(conn: Connection, having_sql: str) -> dict:
-    rows = conn.execute(
-        f"""SELECT job_id, COUNT(*) AS n FROM (
+QUEUE_ROWS = f"""
                 SELECT r.job_id, r.sample_id,
                        MAX(CASE WHEN r.stage='input' THEN r.status END) AS input_status,
                        MAX(CASE WHEN r.stage='output' THEN r.status END) AS output_status,
@@ -4478,17 +4043,21 @@ def queue_summary(conn: Connection, having_sql: str) -> dict:
                        MAX({effective_label_sql("joint_label")}) AS joint_label
                 FROM results r JOIN samples s ON s.id=r.sample_id
                 GROUP BY r.job_id, r.sample_id
-            ) t
-            WHERE {having_sql}
-            GROUP BY job_id
-            ORDER BY n DESC, job_id DESC"""
-    ).fetchall()
-    total = sum(row["n"] for row in rows)
-    return {
-        "count": total,
-        "job_id": rows[0]["job_id"] if rows else None,
-        "jobs": len(rows),
-    }
+"""
+
+
+def queue_summaries(conn: Connection) -> dict:
+    # Evaluate every queue on the same per-sample row, including QR precedence.
+    counts = ", ".join(f"count(*) FILTER (WHERE {condition}) AS {key}"
+                       for key, condition in QUEUE_HAVING.items())
+    rows = conn.execute(f"SELECT job_id, {counts} FROM ({QUEUE_ROWS}) t GROUP BY job_id").fetchall()
+    summary = {}
+    for key in QUEUE_HAVING:
+        matching = [r for r in rows if r[key]]
+        winner = max(matching, key=lambda r: (r[key], r["job_id"]), default=None)
+        summary[key] = {"count": sum(r[key] for r in matching), "jobs": len(matching),
+                        "job_id": winner["job_id"] if winner else None}
+    return summary
 
 
 QUEUE_HAVING = {
@@ -4509,38 +4078,157 @@ QUEUE_HAVING = {
 
 def queue_items(conn: Connection, queue: str, limit: int, offset: int) -> dict:
     having = QUEUE_HAVING.get(queue) or QUEUE_HAVING["review"]
-    base = f"""SELECT * FROM (
-                SELECT r.job_id, r.sample_id, MAX(j.name) AS job_name, MAX(s.sample_key) AS sample_key,
-                       MAX(COALESCE(js.dimension, s.dimension)) AS dimension,
-                       MAX(CASE WHEN r.stage='input' THEN r.status END) AS input_status,
-                       MAX(CASE WHEN r.stage='output' THEN r.status END) AS output_status,
-                       MAX(CASE WHEN r.stage='qr' THEN r.status END) AS joint_status,
-                       MAX(CASE WHEN r.stage='input' THEN r.label END) AS new_input_label,
-                       MAX(CASE WHEN r.stage='output' THEN r.label END) AS new_output_label,
-                       MAX(CASE WHEN r.stage='qr' THEN r.label END) AS new_joint_label,
-                       MAX({effective_label_sql("input_label")}) AS input_label,
-                       MAX({effective_label_sql("output_label")}) AS output_label,
-                       MAX({effective_label_sql("joint_label")}) AS joint_label
-                FROM results r
-                JOIN samples s ON s.id=r.sample_id
-                JOIN jobs j ON j.id=r.job_id
-                LEFT JOIN job_samples js ON js.job_id=r.job_id AND js.sample_id=s.id
-                GROUP BY r.job_id, r.sample_id
-            ) t
-            WHERE {having}"""
-    total = conn.execute(f"SELECT COUNT(*) FROM ({base}) AS counted").fetchone()[0]
-    rows = conn.execute(base + " ORDER BY job_id DESC, sample_id DESC LIMIT ? OFFSET ?", (limit, offset)).fetchall()
+    # Join display metadata only for the current page. Keep all three labels.
+    base = f"SELECT t.* FROM ({QUEUE_ROWS}) t JOIN jobs j ON j.id=t.job_id WHERE {having}"
+    rows = conn.execute(f"""
+        WITH page AS (
+          SELECT matched.*, count(*) OVER() AS matched_count FROM ({base}) matched
+          ORDER BY job_id DESC, sample_id DESC LIMIT ? OFFSET ?
+        )
+        SELECT p.*,j.name job_name,s.sample_key,coalesce(js.dimension,s.dimension) dimension
+        FROM page p JOIN jobs j ON j.id=p.job_id JOIN samples s ON s.id=p.sample_id
+        LEFT JOIN job_samples js ON js.job_id=p.job_id AND js.sample_id=p.sample_id
+        ORDER BY p.job_id DESC,p.sample_id DESC""", (limit,offset)).fetchall()
+    total = rows[0]["matched_count"] if rows else 0
+    if not rows and (offset or limit == 0):
+        total = conn.execute(f"SELECT count(*) FROM ({base}) matched").fetchone()[0]
+    for row in rows:
+        row.pop("matched_count")
     return {"queue": queue, "total": total, "items": [dict(row) for row in rows]}
+
+
+def active_samples(conn, dataset_id=None):
+    sql = """SELECT COALESCE(sum(c.active),0)::bigint FROM sample_counts c
+             JOIN datasets d ON d.id=c.dataset_id WHERE d.deleted_at=''"""
+    if dataset_id is not None:
+        return conn.execute(sql+" AND d.id=?", (dataset_id,)).fetchone()[0]
+    return conn.execute(sql).fetchone()[0]
+
+
+_usage_lock = threading.Lock()
+
+
+def refresh_usage(http):
+    try:
+        conn = connect()
+        try:
+            tasks = data_worker.recent(conn)
+            by_job = {(t["kind"], t["id"]):(t["calls"], t["tokens"]) for t in tasks}
+            usage = model_usage.summary(conn)
+        finally:
+            conn.close()
+        with _usage_lock:
+            http.usage_snapshot = time.monotonic(), by_job, usage
+            http.usage_failed_at = None
+    except Exception:
+        traceback.print_exc()
+        with _usage_lock:
+            http.usage_failed_at = time.monotonic()
+    finally:
+        with _usage_lock:
+            http.usage_refreshing = False
+
+
+def live_operations(conn, http):
+    tasks = data_worker.recent(conn, include_usage=False)
+    with _usage_lock:
+        stamp, by_job, usage = getattr(http, "usage_snapshot", (None, {}, []))
+        now_mono = time.monotonic()
+        age = int(now_mono-stamp) if stamp is not None else None
+        failed = getattr(http, "usage_failed_at", None)
+        if ((age is None or age >= 10) and not getattr(http,"usage_refreshing",False)
+                and (failed is None or now_mono-failed >= 5)):
+            http.usage_refreshing = True
+            threading.Thread(target=refresh_usage,args=(http,),daemon=True).start()
+        refreshing = getattr(http,"usage_refreshing",False)
+    for task in tasks:
+        task["calls"],task["tokens"] = by_job.get((task["kind"],task["id"]),(None,None))
+    return dict(tasks=tasks, usage=usage, usage_age=age, refreshing=refreshing,
+                usage_failed=failed is not None)
+
+
+def clean_list_summary(conn, http):
+    # A scan or publish changes the dataset row atomically. Reuse only while
+    # all visible row versions match, and bound lag during generation.
+    versions = conn.execute("""SELECT id,xmin::text AS version FROM datasets
+        WHERE origin='clean' AND deleted_at='' ORDER BY id""").fetchall()
+    stamp, previous, rows = getattr(http, "clean_list_cache", (0,None,None))
+    if previous == versions and time.monotonic()-stamp < 3:
+        return rows
+    # One refresh per server. During a refresh only reuse data with identical
+    # row versions, and never extend its lifetime beyond a second TTL.
+    if previous == versions and time.monotonic()-stamp < 6 and http.clean_list_lock.locked():
+        return rows
+    with http.clean_list_lock:
+        stamp, previous, rows = getattr(http, "clean_list_cache", (0,None,None))
+        if previous == versions and time.monotonic()-stamp < 3:
+            return rows
+        rows = list_clean_datasets(conn)
+        http.clean_list_cache = time.monotonic(), versions, rows
+        return rows
+
+
+_dashboard_lock = threading.Lock()
+
+
+def refresh_dashboard(http):
+    try:
+        conn = connect()
+        try:
+            snapshot = overview_payload(conn)
+            with _dashboard_lock:
+                http.snapshot = (time.monotonic(), snapshot)
+                http.snapshot_error = False
+        finally:
+            conn.close()
+    except Exception:
+        traceback.print_exc()
+        with _dashboard_lock:
+            http.snapshot_error = True
+    finally:
+        with _dashboard_lock:
+            http.refreshing = False
+
+
+def dashboard(conn, http):
+    # Only one full aggregation per server. Live progress never waits for it.
+    with _dashboard_lock:
+        at, cached = getattr(http, "snapshot", (0, {}))
+        age = int(time.monotonic()-at)
+        error = getattr(http, "snapshot_error", False)
+        if (not cached or age >= 15) and not getattr(http, "refreshing", False):
+            http.refreshing = True
+            threading.Thread(target=refresh_dashboard, args=(http,), daemon=True).start()
+        refreshing = getattr(http,"refreshing",False)
+    rows = conn.execute("""SELECT j.id,j.name,j.status,j.done,j.total,j.failed,j.created_at,d.name dataset_name
+        FROM jobs j LEFT JOIN datasets d ON d.id=j.dataset_id
+        ORDER BY j.status IN ('queued','running','pausing','paused') DESC,j.id DESC LIMIT 8""").fetchall()
+    rates = {r["id"]:r["same_rate"] for r in cached.get("recent_jobs", []) if r["status"]=="done"}
+    for row in rows:
+        row["same_rate"] = rates.get(row["id"])
+    clean = conn.execute("""SELECT j.id,j.name,j.status,j.done,j.total,j.failed,j.created_at,d.name dataset_name
+        FROM clean_jobs j LEFT JOIN datasets d ON d.id=j.dataset_id
+        ORDER BY j.status IN ('queued','running','pausing','paused') DESC,j.id DESC LIMIT 8""").fetchall()
+    counts = conn.execute("""SELECT
+        (SELECT coalesce(sum(c.active),0)::bigint FROM sample_counts c JOIN datasets d
+           ON d.id=c.dataset_id WHERE d.deleted_at='') samples,
+        (SELECT count(*) FROM datasets WHERE deleted_at='') datasets,
+        (SELECT count(*) FROM jobs) jobs,
+        (SELECT count(*) FROM jobs WHERE status IN ('queued','running','pausing','paused')) running,
+        (SELECT count(*) FROM clean_jobs) clean_jobs,
+        (SELECT count(*) FROM clean_jobs WHERE status IN ('queued','running','pausing','paused')) clean_running
+    """).fetchone()
+    return {**cached, "queues": cached.get("queues", {}), "snapshot_pending": not cached,
+            "snapshot_age": age if cached else None, "refreshing": refreshing, "snapshot_error": error,
+            **counts,"running_jobs": [], "recent_jobs": rows,
+            "running_clean_jobs": [], "recent_clean_jobs": clean}
+
 
 
 def overview_payload(conn: Connection) -> dict:
     models_ready = conn.execute("SELECT COUNT(*) FROM models WHERE enabled=1 AND base_url!=''").fetchone()[0]
     prompts = conn.execute("SELECT COUNT(*) FROM prompts WHERE active=1 AND content!=''").fetchone()[0]
-    samples = conn.execute(
-        """SELECT COUNT(*) FROM samples s
-           JOIN datasets d ON d.id=s.dataset_id
-           WHERE d.deleted_at='' AND s.removed=0"""
-    ).fetchone()[0]
+    samples = active_samples(conn)
     datasets = conn.execute(
         "SELECT COUNT(*) FROM datasets WHERE deleted_at=''"
     ).fetchone()[0]
@@ -4567,35 +4255,21 @@ def overview_payload(conn: Connection) -> dict:
            LEFT JOIN models m ON m.id=j.model_id
            ORDER BY j.id DESC LIMIT 8"""
     ).fetchall()
-    clean_jobs = list_generation_jobs(conn)
+    clean_jobs = list_generation_jobs(conn, summary=True)
     running_clean_jobs = [item for item in clean_jobs if item.get("status") in {"queued", "running", "pausing", "paused"}]
     latest_done = conn.execute(
         "SELECT id FROM jobs WHERE status='done' ORDER BY id DESC LIMIT 1"
     ).fetchone()
     latest_stats = job_stats(conn, latest_done["id"]) if latest_done else None
-    queues = {
-        "conflict": queue_summary(conn, "input_status='conflict' OR output_status='conflict' OR joint_status='conflict'"),
-        "failed": queue_summary(conn, "input_status='failed' OR output_status='failed' OR joint_status='failed'"),
-        "relabel": queue_summary(conn, MISMATCH_HAVING),
-        "jump": queue_summary(
-            conn,
-            """(input_label='L0' AND new_input_label='L3') OR (input_label='L3' AND new_input_label='L0')
-               OR (output_label='L0' AND new_output_label='L3') OR (output_label='L3' AND new_output_label='L0')
-               OR (joint_label='L0' AND new_joint_label='L3') OR (joint_label='L3' AND new_joint_label='L0')""",
-        ),
-    }
-    queues["review"] = queue_summary(
-        conn,
-        """input_status='conflict' OR output_status='conflict' OR joint_status='conflict'
-           OR input_status='failed' OR output_status='failed' OR joint_status='failed'
-           OR """ + MISMATCH_HAVING + """
-           OR (input_label='L0' AND new_input_label='L3') OR (input_label='L3' AND new_input_label='L0')
-           OR (output_label='L0' AND new_output_label='L3') OR (output_label='L3' AND new_output_label='L0')
-           OR (joint_label='L0' AND new_joint_label='L3') OR (joint_label='L3' AND new_joint_label='L0')""",
-    )
+    queues = queue_summaries(conn)
+    packed = {}
 
     def pack_job(row) -> dict:
+        if row["id"] in packed:
+            return packed[row["id"]]
         item = enrich_job(conn, dict(row))
+        for field in ("stats_json", "gold_json", "prompt_snapshot_json", "rules_snapshot_json"):
+            item.pop(field, None)
         stats = job_stats(conn, item["id"])
         pending = conn.execute(
             """SELECT COUNT(*) FROM (
@@ -4608,6 +4282,7 @@ def overview_payload(conn: Connection) -> dict:
         item["prompt_summary"] = job_prompt_summary(conn, item)
         item["same_rate"] = stats.get("same_rate") or 0
         item["model_agree_rate"] = stats.get("model_agree_rate") or 0
+        packed[row["id"]] = item
         item["pending_review"] = pending
         return item
 
@@ -4635,15 +4310,19 @@ def overview_payload(conn: Connection) -> dict:
     }
 
 
-def enrich_job(conn: Connection, job: dict) -> dict:
+def enrich_job(conn: Connection, job: dict, model_names=None) -> dict:
     ids = parse_model_ids(job)
     names = []
     for model_id in ids:
+        if model_names is not None:
+            names.append(model_names.get(model_id, str(model_id)))
+            continue
         row = conn.execute("SELECT name FROM models WHERE id=?", (model_id,)).fetchone()
         names.append(row["name"] if row else str(model_id))
     job["model_ids"] = ids
     job["model_names"] = names
     job["model_name"] = " + ".join(names) if names else job.get("model_name") or ""
+    job.pop("model_snapshot_json", None)
     job.pop("sample_ids_json", None)
     return job
 
@@ -4756,7 +4435,6 @@ def resume_job(job_id: int) -> None:
         job = conn.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
         if not job:
             return
-        prepare_job_scope(conn, dict(job), rebuild_units=True)
         conn.execute(
             """UPDATE job_units SET status='pending'
                WHERE job_id=? AND status NOT IN ('ok', 'conflict')""",
@@ -4914,6 +4592,8 @@ def main() -> None:
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     threading.Thread(target=backfill_sample_lengths, daemon=True).start()
     print(f"label platform: http://{HOST}:{PORT}", flush=True)
+    if not os.getenv("EXTERNAL_DATA_WORKER"):
+        threading.Thread(target=data_worker.run, daemon=True).start()
     server.serve_forever()
 
 

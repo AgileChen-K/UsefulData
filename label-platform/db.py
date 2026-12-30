@@ -6,12 +6,13 @@ import json
 import os
 import secrets
 import sqlite3
+import threading
 import subprocess
 from datetime import datetime
 from pathlib import Path
 
 import psycopg2
-from psycopg2.extras import RealDictCursor, execute_batch
+from psycopg2.extras import RealDictCursor, execute_batch, execute_values
 from psycopg2.pool import ThreadedConnectionPool
 
 ROOT = Path(__file__).resolve().parent
@@ -60,7 +61,7 @@ class Cursor:
         return self
 
     def executemany(self, sql: str, seq_of_args):
-        execute_batch(self._cursor, convert_sql(sql), list(seq_of_args), page_size=500)
+        execute_batch(self._cursor, convert_sql(sql), seq_of_args, page_size=500)
         return self
 
     def fetchone(self):
@@ -72,6 +73,10 @@ class Cursor:
 
     def fetchall(self):
         return [wrap_row(row) for row in self._cursor.fetchall()]
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
 
     @property
     def description(self):
@@ -90,6 +95,22 @@ class Connection:
     def executemany(self, sql: str, seq_of_args):
         cursor = Cursor(self._raw.cursor())
         return cursor.executemany(sql, seq_of_args)
+
+    def stream(self, sql, args):
+        """Read in bounded batches within the caller's transaction."""
+        with self._raw.cursor(name="stream_"+secrets.token_hex(8), cursor_factory=RealDictCursor) as cursor:
+            cursor.itersize = 1000
+            cursor.execute(convert_sql(sql),args)
+            yield from cursor
+
+    def insert_many(self, sql, rows):
+        """Batch simple INSERTs while preserving literals in the VALUES template."""
+        prefix, template = sql.split("VALUES ", 1)
+        template, conflict, clause = template.partition("ON CONFLICT")
+        suffix = " " + conflict + clause if conflict else ""
+        with self._raw.cursor() as cursor:
+            execute_values(cursor, prefix+"VALUES %s"+suffix, rows,
+                           template=convert_sql(template), page_size=500)
 
     def executescript(self, script: str):
         cursor = self._raw.cursor()
@@ -110,7 +131,10 @@ class Connection:
         except Exception:
             pass
         if self._pooled and POOL is not None:
-            POOL.putconn(self._raw)
+            try:
+                POOL.putconn(self._raw)
+            finally:
+                _slots.release()
         else:
             self._raw.close()
 
@@ -251,14 +275,26 @@ def grant_app_privileges() -> None:
     raw.close()
 
 
-def init_pool() -> None:
+_pool_lock = threading.Lock()
+POOL_SIZE = 24
+_slots = threading.BoundedSemaphore(POOL_SIZE)
+
+
+def init_pool(minimum: int = 4) -> None:
+    with _pool_lock:
+        _init_pool(minimum)
+
+
+def _init_pool(minimum) -> None:
     global POOL
     if POOL is not None:
         return
     config = load_config()
+    # psycopg2 closes returned connections above minconn. Retain burst capacity
+    # so simultaneous page loads do not serialize on new TCP connections.
     POOL = ThreadedConnectionPool(
-        1,
-        24,
+        minimum,
+        POOL_SIZE,
         host=config["host"],
         port=int(config["port"]),
         dbname=config["dbname"],
@@ -269,7 +305,13 @@ def init_pool() -> None:
 
 def connect() -> Connection:
     init_pool()
-    raw = POOL.getconn()
+    if not _slots.acquire(timeout=10):
+        raise TimeoutError("等待数据库连接超时")
+    try:
+        raw = POOL.getconn()
+    except Exception:
+        _slots.release()
+        raise
     raw.autocommit = False
     return Connection(raw, pooled=True)
 
@@ -332,7 +374,7 @@ def migrate_sqlite_if_needed(conn: Connection) -> None:
 
 def backup_database() -> dict:
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     target = BACKUP_DIR / f"label_platform-{stamp}.dump"
     config = load_config()
     dump = PG_DUMP if PG_DUMP.exists() else Path("pg_dump")

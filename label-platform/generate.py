@@ -2,14 +2,18 @@
 """Missing-side generation jobs for the data management platform."""
 from __future__ import annotations
 
+import hashlib
 import json
-import queue
+from concurrent.futures import ThreadPoolExecutor
+from itertools import islice
 import re
 import sqlite3
 import threading
 import time
 import urllib.error
 import urllib.request
+
+from model_usage import request_json
 from datetime import datetime
 from pathlib import Path
 
@@ -551,10 +555,11 @@ def call_generate_model(model: dict, system_prompt: str, user_text: str, tempera
             headers["Authorization"] = f"Bearer {model['api_key']}"
         req = urllib.request.Request(model["base_url"], data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=300) as resp:
-                result = json.loads(resp.read().decode("utf-8"))
+            result = request_json(req, 300, model, "generate")
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
+            if model.get("api_key"):
+                detail = detail.replace(model["api_key"], "[已隐藏]")
             last_error = f"HTTP {exc.code}: {detail[:300]}"
             if variant and exc.code in (400, 404, 422):
                 continue
@@ -597,27 +602,63 @@ def record_to_task(row: dict) -> dict:
     }
 
 
-def build_pools(conn: Connection, dataset_id: int) -> tuple[set[str], set[str]]:
-    prompt_pool, response_pool = set(), set()
-    for row in conn.execute("SELECT prompt, response FROM clean_records WHERE dataset_id=?", (dataset_id,)).fetchall():
-        if (row["prompt"] or "").strip():
-            prompt_pool.add(norm(row["prompt"]))
-        if (row["response"] or "").strip():
-            response_pool.add(norm(row["response"]))
-    for row in conn.execute(
-        "SELECT kind, prompt_text, response_text FROM clean_items WHERE dataset_id=? AND status='ok'",
-        (dataset_id,),
-    ).fetchall():
-        if row["kind"] == "prompt" and row["prompt_text"]:
-            prompt_pool.add(norm(row["prompt_text"]))
-        elif row["kind"] == "response" and row["response_text"]:
-            response_pool.add(norm(row["response_text"]))
-        elif row["kind"] == "pair":
-            if row["prompt_text"]:
-                prompt_pool.add(norm(row["prompt_text"]))
-            if row["response_text"]:
-                response_pool.add(norm(row["response_text"]))
-    return prompt_pool, response_pool
+def pool_rows(conn, dataset_id, generated):
+    query = ("SELECT id,kind,prompt_text AS prompt,response_text AS response FROM clean_items "
+             "WHERE status='ok'" if generated else
+             "SELECT id,'pair' AS kind,prompt,response FROM clean_records WHERE true")
+    last_id = 0
+    while True:
+        rows = conn.execute(query + " AND dataset_id=? AND id>? ORDER BY id LIMIT 500",
+                            (dataset_id, last_id)).fetchall()
+        if not rows:
+            return
+        yield from rows
+        last_id = rows[-1]["id"]
+
+
+def dedup_key(text: str) -> bytes:
+    normalized = norm(text)
+    return hashlib.sha256(normalized.encode("utf-8")).digest() if normalized else b""
+
+
+def build_pools(conn: Connection, dataset_id: int) -> tuple[set[bytes], set[bytes]]:
+    prompts, responses = set(), set()
+    for generated in (False, True):
+        for row in pool_rows(conn, dataset_id, generated):
+            if row["kind"] in ("prompt", "pair") and row["prompt"].strip():
+                prompts.add(dedup_key(row["prompt"]))
+            if row["kind"] in ("response", "pair") and row["response"].strip():
+                responses.add(dedup_key(row["response"]))
+    return prompts, responses
+
+
+def pending_tasks(conn, job_id, kind, page_size):
+    last_id = 0
+    while True:
+        rows = conn.execute(
+            """SELECT i.id AS item_id,i.record_id,i.kind,i.sample_key,r.dimension,r.name,
+                      r.label_id,r.prompt,r.response,r.joint_label
+               FROM clean_items i JOIN clean_records r ON r.id=i.record_id
+               WHERE i.job_id=? AND i.status='pending' AND i.kind=? AND i.id>?
+               ORDER BY i.id LIMIT ?""", (job_id,kind,last_id,page_size)).fetchall()
+        conn.commit()
+        if not rows:
+            return
+        last_id = rows[-1]["item_id"]
+        for row in rows:
+            yield record_to_task(row)
+
+
+def generation_batches(conn, job_id, batch_size):
+    # One bounded page per kind. Preserve round-robin dispatch and stable ID order.
+    streams = {kind: pending_tasks(conn, job_id, kind, max(64,batch_size)) for kind in KINDS}
+    while streams:
+        for kind in list(streams):
+            batch = list(islice(streams[kind], batch_size))
+            if not batch:
+                del streams[kind]
+            else:
+                yield kind, batch
 
 
 def parse_text_list(value) -> list[str]:
@@ -751,11 +792,11 @@ TARGET_BASE_SQL = (
 )
 
 # 需要补齐或修复，且最新一次生成还没有成功
-TODO_SQL = TARGET_BASE_SQL + """ AND id NOT IN (
-    SELECT record_id FROM (
+TODO_SQL = TARGET_BASE_SQL + """ AND NOT EXISTS (
+    SELECT 1 FROM (
         SELECT DISTINCT ON (record_id) record_id, status FROM clean_items
         WHERE dataset_id=? ORDER BY record_id, id DESC
-    ) latest WHERE status='ok'
+    ) latest WHERE status='ok' AND latest.record_id=clean_records.id
 )"""
 
 
@@ -767,174 +808,99 @@ def count_todo_records(conn: Connection, dataset_id: int) -> int:
     return int(row[0] or 0)
 
 
-def plan_auto_findings(conn: Connection, dataset_id: int, record_ids: list[int] | None = None):
-    """算出自动模式要把哪些问题记录送去重生成，不写库。重复项不自动改写，由人工决定。"""
+def plan_auto_findings(conn, dataset_id, record_ids=None):
+    """Stream the first actionable finding per record in the original priority order."""
     from review import DUP_TYPES, repair_kind_for_finding
 
-    sql = "SELECT * FROM quality_findings WHERE dataset_id=? AND status='open' ORDER BY id"
-    args: list = [dataset_id]
+    sql = """SELECT f.record_id,f.finding_type,f.side,r.prompt,r.response,
+        r.source_status,r.missing_kind,r.repair_kind,i.id AS item_id,i.status AS item_status
+        FROM quality_findings f JOIN clean_records r ON r.id=f.record_id AND r.dataset_id=f.dataset_id
+        LEFT JOIN LATERAL (SELECT id,status FROM clean_items
+            WHERE dataset_id=r.dataset_id AND record_id=r.id ORDER BY id DESC LIMIT 1) i ON true
+        WHERE f.dataset_id=? AND f.status='open' AND f.finding_type<>ALL(?)
+          AND r.source_status<>'corrupt_source' AND coalesce(r.review_status,'') NOT IN ('excluded','rejected')"""
+    args = [dataset_id, list(DUP_TYPES)]
     if record_ids:
-        sql = (
-            "SELECT * FROM quality_findings WHERE dataset_id=? AND status='open' AND record_id IN ("
-            + ",".join(["?"] * len(record_ids))
-            + ") ORDER BY id"
-        )
-        args.extend(record_ids)
-    findings = [dict(row) for row in conn.execute(sql, args).fetchall() if row["finding_type"] not in DUP_TYPES]
-    if not findings:
-        return [], [], []
-    wanted = sorted({int(row["record_id"]) for row in findings})
-    records = {
-        int(row["id"]): dict(row)
-        for row in conn.execute(
-            "SELECT * FROM clean_records WHERE dataset_id=? AND id IN (" + ",".join(["?"] * len(wanted)) + ")",
-            [dataset_id, *wanted],
-        ).fetchall()
-    }
-    latest = {
-        int(row["record_id"]): dict(row)
-        for row in conn.execute(
-            """SELECT DISTINCT ON (record_id) *
-               FROM clean_items
-               WHERE dataset_id=? AND record_id IN ("""
-            + ",".join(["?"] * len(wanted))
-            + """)
-               ORDER BY record_id, id DESC""",
-            [dataset_id, *wanted],
-        ).fetchall()
-    }
-    prepared_ids: list[int] = []
-    repair_updates: list[tuple] = []
-    supersede_ids: list[int] = []
-    seen: set[int] = set()
-    for finding in findings:
-        record_id = int(finding["record_id"])
-        record = records.get(record_id)
-        if not record or record_id in seen:
+        sql += " AND f.record_id=ANY(?)"
+        args.append(record_ids)
+    last = None
+    for row in conn.stream(sql+" ORDER BY f.record_id,f.id", args):
+        rid = row["record_id"]
+        if rid == last:
             continue
-        if (record.get("source_status") or "") == "corrupt_source":
-            continue
-        if (record.get("review_status") or "") in ("excluded", "rejected"):
-            continue
-        missing_kind = record.get("missing_kind") or ""
-        repair_kind = record.get("repair_kind") or ""
-        ready_missing = (record.get("source_status") or "") == "ready" and missing_kind
-        if ready_missing or repair_kind:
-            seen.add(record_id)
-            prepared_ids.append(record_id)
-            item = latest.get(record_id)
-            # 修复过仍有问题：旧结果作废，才会重新生成
-            if repair_kind and item and item.get("status") == "ok":
-                supersede_ids.append(int(item["id"]))
-            continue
-        kind = repair_kind_for_finding(finding, record)
-        if not kind:
-            continue
-        seen.add(record_id)
-        item = latest.get(record_id)
-        if item and item.get("status") in ("ok", "fail", "pending"):
-            supersede_ids.append(int(item["id"]))
-        repair_updates.append((kind, record_id))
-        prepared_ids.append(record_id)
-    return prepared_ids, supersede_ids, repair_updates
+        kind, supersede = "", None
+        if (row["source_status"] == "ready" and row["missing_kind"]) or row["repair_kind"]:
+            if row["repair_kind"] and row["item_status"] == "ok":
+                supersede = row["item_id"]
+        else:
+            kind = repair_kind_for_finding(row,row)
+            if not kind:
+                continue
+            if row["item_status"] in ("ok","fail","pending"):
+                supersede = row["item_id"]
+        last = rid
+        yield rid,kind,supersede
 
 
-def prepare_auto_findings(conn: Connection, dataset_id: int, record_ids: list[int] | None = None) -> int:
+def prepare_auto_findings(conn, dataset_id, record_ids=None):
     from review import mark_dataset_changed
 
-    prepared_ids, supersede_ids, repair_updates = plan_auto_findings(conn, dataset_id, record_ids)
-    if supersede_ids:
-        conn.executemany(
-            "UPDATE clean_items SET status='superseded' WHERE id=?",
-            [(item_id,) for item_id in supersede_ids],
-        )
-    if repair_updates:
-        conn.executemany(
-            """UPDATE clean_records
-               SET repair_kind=?, review_status='', final_prompt='', final_response='',
-                   gen_kind='', gen_model_id=0, gen_model_name='', prompt_generated=0, response_generated=0
-               WHERE id=?""",
-            repair_updates,
-        )
-    for index in range(0, len(prepared_ids), 500):
-        chunk = prepared_ids[index : index + 500]
-        conn.execute(
-            "UPDATE quality_findings SET status='regen' WHERE dataset_id=? AND status='open' AND record_id IN ("
-            + ",".join(["?"] * len(chunk))
-            + ")",
-            [dataset_id, *chunk],
-        )
-    if prepared_ids:
-        mark_dataset_changed(conn, dataset_id)
-    return len(prepared_ids)
-
-
-def select_targets(
-    conn: Connection,
-    dataset_id: int,
-    gen_mode: str,
-    only_kind: str = "",
-    record_ids: list[int] | None = None,
-    plan: tuple | None = None,
-) -> list[dict]:
-    """生成任务实际会处理的记录。plan 用于在不写库时预演自动模式。"""
-    _, supersede_ids, repair_updates = plan or ([], [], [])
-    repairs = {int(record_id): kind for kind, record_id in repair_updates}
-    superseded = {int(item_id) for item_id in supersede_ids}
-    done_ids = {
-        int(row["record_id"])
-        for row in conn.execute(
-            """SELECT DISTINCT ON (record_id) record_id, id, status FROM clean_items
-               WHERE dataset_id=? ORDER BY record_id, id DESC""",
-            (dataset_id,),
-        ).fetchall()
-        if row["status"] == "ok" and int(row["id"]) not in superseded
-    }
-    columns = "SELECT id, sample_key, missing_kind, repair_kind FROM clean_records"
-    rows = [
-        dict(row)
-        for row in conn.execute(f"{columns} WHERE dataset_id=? AND {TARGET_BASE_SQL}", (dataset_id,)).fetchall()
-    ]
-    present = {int(row["id"]) for row in rows}
-    extra = [record_id for record_id in repairs if record_id not in present]
-    for index in range(0, len(extra), 500):
-        chunk = extra[index : index + 500]
-        rows.extend(
-            dict(row)
-            for row in conn.execute(
-                f"{columns} WHERE dataset_id=? AND id IN (" + ",".join(["?"] * len(chunk)) + ")",
-                [dataset_id, *chunk],
-            ).fetchall()
-        )
-    wanted = {int(item) for item in (record_ids or [])}
-    targets = []
-    for row in rows:
-        record_id = int(row["id"])
-        if record_ids and record_id not in wanted:
-            continue
-        missing_kind = row.get("missing_kind") or ""
-        repair_kind = repairs.get(record_id, row.get("repair_kind") or "")
-        if gen_mode not in ("auto", "missing") and only_kind and only_kind not in (missing_kind, repair_kind):
-            continue
-        if gen_mode in ("input", "output") and "pair" in (missing_kind, repair_kind):
-            continue
-        if record_id in done_ids:
-            continue
-        targets.append({"id": record_id, "sample_key": row["sample_key"], "missing_kind": repair_kind or missing_kind})
-    order = {"prompt": 1, "response": 2}
-    targets.sort(key=lambda item: (order.get(item["missing_kind"], 3), item["id"]))
-    return targets
+    plan = plan_auto_findings(conn,dataset_id,record_ids)
+    batch = list(islice(plan,1000))
+    if not batch:
+        return 0
+    conn.execute("""CREATE TEMP TABLE repair_plan (
+        rid integer PRIMARY KEY,kind text, supersede integer) ON COMMIT DROP""")
+    total = 0
+    while batch:
+        total += len(batch)
+        conn.insert_many("INSERT INTO repair_plan VALUES (?, ?, ?)",batch)
+        batch = list(islice(plan,1000))
+    conn.execute("ANALYZE repair_plan")
+    conn.execute("""UPDATE clean_items i SET status='superseded'
+        FROM repair_plan p WHERE i.id=p.supersede""")
+    conn.execute("""UPDATE clean_records r SET repair_kind=p.kind, review_status='', final_prompt='',
+        final_response='',gen_kind='',gen_model_id=0,gen_model_name='',prompt_generated=0,response_generated=0
+        FROM repair_plan p WHERE p.kind<>'' AND r.id=p.rid""")
+    conn.execute("""UPDATE quality_findings f SET status='regen' FROM repair_plan p
+        WHERE f.dataset_id=? AND f.status='open' AND f.record_id=p.rid""",(dataset_id,))
+    conn.execute("DROP TABLE pg_temp.repair_plan")
+    mark_dataset_changed(conn,dataset_id)
+    return total
 
 
 def generation_targets(conn: Connection, dataset_id: int) -> dict:
-    plan = plan_auto_findings(conn, dataset_id)
-    return {
-        "auto": len(select_targets(conn, dataset_id, "auto", plan=plan)),
-        "missing": len(select_targets(conn, dataset_id, "missing")),
-        "input": len(select_targets(conn, dataset_id, "input", "prompt")),
-        "output": len(select_targets(conn, dataset_id, "output", "response")),
-        "todo": count_todo_records(conn, dataset_id),
-    }
+    # One pass for the three manual modes. Automatic mode adds new repairs
+    # and previously successful repairs invalidated by an open finding.
+    counts = conn.execute(f"""SELECT count(*) AS missing,
+        count(*) FILTER (WHERE 'prompt' IN (missing_kind,repair_kind)
+            AND 'pair' NOT IN (missing_kind,repair_kind)) AS input,
+        count(*) FILTER (WHERE 'response' IN (missing_kind,repair_kind)
+            AND 'pair' NOT IN (missing_kind,repair_kind)) AS output
+        FROM clean_records WHERE dataset_id=? AND {TODO_SQL}""",(dataset_id,dataset_id)).fetchone()
+    extra = sum(1 for _,kind,old in plan_auto_findings(conn,dataset_id) if kind or old)
+    return {**counts, "auto":counts["missing"]+extra, "todo":counts["missing"]}
+
+
+def enqueue_targets(conn, job_id, dataset_id, gen_mode, only_kind, record_ids, limit):
+    sql = f"""INSERT INTO clean_items(job_id,dataset_id,record_id,sample_key,kind,status,updated_at)
+        SELECT ?,?,id,sample_key,coalesce(nullif(repair_kind,''),missing_kind),'pending',?
+        FROM clean_records WHERE dataset_id=? AND {TODO_SQL}"""
+    args = [job_id,dataset_id,now_text(),dataset_id,dataset_id]
+    if record_ids:
+        sql += " AND id=ANY(?)"
+        args.append(record_ids)
+    if gen_mode not in ("auto","missing") and only_kind:
+        sql += " AND ? IN (missing_kind,repair_kind)"
+        args.append(only_kind)
+    if gen_mode in ("input","output"):
+        sql += " AND 'pair' NOT IN (missing_kind,repair_kind)"
+    sql += """ ORDER BY CASE coalesce(nullif(repair_kind,''),missing_kind)
+        WHEN 'prompt' THEN 1 WHEN 'response' THEN 2 ELSE 3 END,id"""
+    if limit:
+        sql += " LIMIT ?"
+        args.append(limit)
+    return conn.execute(sql,args).rowcount
 
 
 def create_generation_job(conn: Connection, body: dict) -> dict:
@@ -992,11 +958,6 @@ def create_generation_job(conn: Connection, body: dict) -> dict:
     enable_thinking = 1 if body.get("enable_thinking") in (1, True, "1", "true") else 0
     if gen_mode == "auto":
         prepare_auto_findings(conn, dataset_id, record_ids or None)
-    targets = select_targets(conn, dataset_id, gen_mode, only_kind, record_ids or None)
-    if item_limit:
-        targets = targets[:item_limit]
-    if not targets:
-        raise ValueError("没有可生成的记录。已成功的条目会跳过，损坏源需要先修复。")
     job_id = insert_id(
         conn,
         """INSERT INTO clean_jobs(
@@ -1021,7 +982,7 @@ def create_generation_job(conn: Connection, body: dict) -> dict:
             enable_thinking,
             only_kind,
             item_limit,
-            len(targets),
+            0,
             now_text(),
             gen_mode,
             ",".join(parse_text_list(body.get("dimensions") or body.get("dimension") or "")),
@@ -1030,12 +991,10 @@ def create_generation_job(conn: Connection, body: dict) -> dict:
             snapshot_gen_prompts(conn),
         ),
     )
-    stamp = now_text()
-    conn.executemany(
-        """INSERT INTO clean_items(job_id, dataset_id, record_id, sample_key, kind, status, updated_at)
-           VALUES (?, ?, ?, ?, ?, 'pending', ?)""",
-        [(job_id, dataset_id, row["id"], row["sample_key"], row["missing_kind"], stamp) for row in targets],
-    )
+    total = enqueue_targets(conn,job_id,dataset_id,gen_mode,only_kind,record_ids,item_limit)
+    if not total:
+        raise ValueError("没有可生成的记录。已成功的条目会跳过，损坏源需要先修复。")
+    conn.execute("UPDATE clean_jobs SET total=? WHERE id=?", (total,job_id))
     if (dataset.get("clean_status") or "") == "published":
         conn.execute("UPDATE datasets SET clean_status='stale' WHERE id=?", (dataset_id,))
     else:
@@ -1048,7 +1007,7 @@ def create_generation_job(conn: Connection, body: dict) -> dict:
     invalidate_dataset_cache(conn, dataset_id)
     conn.commit()
     start_generation_job(job_id)
-    return {"ok": True, "job_id": job_id, "total": len(targets)}
+    return {"ok": True, "job_id": job_id, "total": total}
 
 
 def start_generation_job(job_id: int) -> None:
@@ -1101,6 +1060,9 @@ def duration_between(started: str, finished: str) -> int:
 
 
 def repair_item_durations(conn: Connection, job_id: int) -> None:
+    if not conn.execute("""SELECT 1 FROM clean_items WHERE job_id=? AND status IN ('ok','fail')
+                           AND (duration_ms<=0 OR duration_ms>600000) LIMIT 1""",(job_id,)).fetchone():
+        return
     rows = conn.execute(
         """SELECT id, status, started_at, finished_at, duration_ms
            FROM clean_items
@@ -1148,7 +1110,7 @@ def repair_item_durations(conn: Connection, job_id: int) -> None:
 
 def mark_item(conn: Connection, item_id: int, status: str, model: dict, error: str, prompt_text: str = "", response_text: str = "", attempts: int = 0) -> None:
     finished = now_text()
-    row = conn.execute("SELECT started_at FROM clean_items WHERE id=?", (item_id,)).fetchone()
+    row = conn.execute("SELECT started_at,job_id,status,record_id,kind FROM clean_items WHERE id=?", (item_id,)).fetchone()
     started = (row or {}).get("started_at") or finished
     duration_ms = duration_between(started, finished)
     conn.execute(
@@ -1170,10 +1132,12 @@ def mark_item(conn: Connection, item_id: int, status: str, model: dict, error: s
             item_id,
         ),
     )
-    if status == "ok":
-        row = conn.execute("SELECT record_id, kind FROM clean_items WHERE id=?", (item_id,)).fetchone()
-        if row:
-            save_record_provenance(conn, int(row["record_id"]), row.get("kind") or "", model.get("name") or "", int(model.get("id") or 0))
+    if row and row["status"] != status:
+        conn.execute("UPDATE clean_jobs SET done=done+?, failed=failed+? WHERE id=?",
+                     (int(status == "ok") - int(row["status"] == "ok"),
+                      int(status == "fail") - int(row["status"] == "fail"), row["job_id"]))
+    if row and status == "ok":
+        save_record_provenance(conn, int(row["record_id"]), row["kind"], model.get("name") or "", int(model.get("id") or 0))
 
 
 def refresh_job_counts(conn: Connection, job_id: int) -> tuple[int, int, int]:
@@ -1191,20 +1155,20 @@ def refresh_job_counts(conn: Connection, job_id: int) -> tuple[int, int, int]:
     return total, done, failed
 
 
-def accept_candidate(kind: str, prompt_text: str, response_text: str, prompt_pool: set[str], response_pool: set[str]) -> str:
+def accept_candidate(kind: str, prompt_text: str, response_text: str, prompt_pool: set[bytes], response_pool: set[bytes]) -> str:
     if kind == "prompt":
-        key = norm(prompt_text)
+        key = dedup_key(prompt_text)
         if not key or key in prompt_pool:
             return "duplicate text"
         prompt_pool.add(key)
         return ""
     if kind == "response":
-        key = norm(response_text)
+        key = dedup_key(response_text)
         if not key or key in response_pool:
             return "duplicate text"
         response_pool.add(key)
         return ""
-    prompt_key, response_key = norm(prompt_text), norm(response_text)
+    prompt_key, response_key = dedup_key(prompt_text), dedup_key(response_text)
     if not prompt_key or prompt_key in prompt_pool or not response_key or response_key in response_pool:
         return "duplicate text"
     prompt_pool.add(prompt_key)
@@ -1212,7 +1176,7 @@ def accept_candidate(kind: str, prompt_text: str, response_text: str, prompt_poo
     return ""
 
 
-def process_parsed_item(task: dict, parsed: dict | None, model: dict, pools: tuple[set[str], set[str]], lock: threading.Lock, conn: Connection, job_id: int, control: dict, attempts: int) -> tuple[bool, str]:
+def process_parsed_item(task: dict, parsed: dict | None, model: dict, pools: tuple[set[bytes], set[bytes]], lock: threading.Lock, conn: Connection, job_id: int, control: dict, attempts: int) -> tuple[bool, str]:
     if not parsed:
         return False, "model output missing id/text"
     if task["kind"] == "pair":
@@ -1230,8 +1194,9 @@ def process_parsed_item(task: dict, parsed: dict | None, model: dict, pools: tup
         reason = accept_candidate(task["kind"], prompt_text, response_text, pools[0], pools[1])
         if reason:
             return False, reason
-        mark_item(conn, task["item_id"], "ok", model, "", prompt_text, response_text, attempts)
-        conn.commit()
+    # The caller commits the batch and its attempt records together.
+    mark_item(conn, task["item_id"], "ok", model, "", prompt_text, response_text, attempts)
+    with lock:
         push_recent(
             control,
             {
@@ -1256,6 +1221,10 @@ def choose_retry_model(models: list[dict], current: dict, attempt: int, switch: 
     return models[(index + attempt) % len(models)]
 
 
+# Reserve DB capacity for API requests and usage logging across concurrent jobs.
+GENERATION_SLOTS = threading.BoundedSemaphore(8)
+
+
 def run_generation_job(job_id: int) -> None:
     conn = connect()
     control = RUNNING.get(job_id) or {"stop": threading.Event(), "pause": threading.Event(), "recent": []}
@@ -1263,6 +1232,8 @@ def run_generation_job(job_id: int) -> None:
     try:
         job = dict(conn.execute("SELECT * FROM clean_jobs WHERE id=?", (job_id,)).fetchone())
         models = load_models(conn, parse_model_ids(job["model_ids_json"]))
+        for model in models:
+            model["_job_id"] = job_id
         conn.execute(
             "UPDATE clean_jobs SET status='running', started_at=CASE WHEN started_at='' THEN ? ELSE started_at END, note='' WHERE id=?",
             (now_text(), job_id),
@@ -1270,27 +1241,9 @@ def run_generation_job(job_id: int) -> None:
         conn.execute("UPDATE datasets SET clean_status='generating' WHERE id=?", (job["dataset_id"],))
         conn.commit()
         pools = build_pools(conn, job["dataset_id"])
-        rows = conn.execute(
-            """SELECT i.id AS item_id, i.record_id, i.kind, i.sample_key, r.dimension, r.name, r.label_id,
-                      r.prompt, r.response, r.missing_kind, r.repair_kind, r.label_id, r.joint_label
-               FROM clean_items i
-               JOIN clean_records r ON r.id=i.record_id
-               WHERE i.job_id=? AND i.status!='ok'
-               ORDER BY CASE i.kind WHEN 'prompt' THEN 1 WHEN 'response' THEN 2 ELSE 3 END, i.id""",
-            (job_id,),
-        ).fetchall()
-        tasks = [record_to_task(dict(row)) for row in rows]
-        batches: queue.Queue = queue.Queue()
-        batch_size = int(job["batch_size"] or 8)
-        groups = {kind: [item for item in tasks if item["kind"] == kind] for kind in KINDS}
-        offsets = {kind: 0 for kind in KINDS}
-        while any(offsets[kind] < len(groups[kind]) for kind in KINDS):
-            for kind in KINDS:
-                start = offsets[kind]
-                if start >= len(groups[kind]):
-                    continue
-                batches.put((kind, groups[kind][start : start + batch_size]))
-                offsets[kind] = start + batch_size
+        refresh_job_counts(conn, job_id)
+        conn.commit()
+        batches = generation_batches(conn, job_id, max(1, int(job["batch_size"] or 8)))
         schedule = job["schedule_mode"]
         workers = []
         if schedule == "parallel":
@@ -1298,40 +1251,45 @@ def run_generation_job(job_id: int) -> None:
                 for _ in range(int(job["workers_per_model"] or 1)):
                     workers.append(model)
         else:
-            workers = [models[0]] * (1 if schedule != "parallel" else 1)
-            if schedule == "rotate":
-                workers = [models[0]]
+            workers = [models[0]]
         workers = workers[: int(job["max_concurrency"] or len(workers) or 1)]
         if not workers:
             workers = [models[0]]
-        batch_seq = {"value": 0}
+        dispatch = threading.Lock()
+        batch_seq = 0
+        aborted = threading.Event()
 
-        def worker(bound_model: dict) -> None:
-            local = connect()
-            try:
-                while not control["stop"].is_set() and not control["pause"].is_set():
+        def worker(bound_model):
+            nonlocal batch_seq
+            def stopping():
+                return aborted.is_set() or control["stop"].is_set() or control["pause"].is_set()
+
+            while not stopping():
+                if not GENERATION_SLOTS.acquire(timeout=0.25):
+                    continue
+                try:
+                    with dispatch:
+                        if stopping():
+                            return
+                        entry = next(batches, None)
+                        if entry is None:
+                            return
+                        kind, batch = entry
+                        model = models[batch_seq % len(models)] if schedule == "rotate" else bound_model
+                        batch_seq += 1
+                    local = connect()
                     try:
-                        kind, batch = batches.get_nowait()
-                    except queue.Empty:
-                        return
-                    with lock:
-                        batch_seq["value"] += 1
-                        seq = batch_seq["value"]
-                    if schedule == "rotate":
-                        model = models[(seq - 1) % len(models)]
-                    elif schedule == "single":
-                        model = models[0]
-                    else:
-                        model = bound_model
-                    process_batch(local, job, batch, kind, model, models, pools, lock, control, retry=False)
-            finally:
-                local.close()
+                        process_batch(local, job, batch, kind, model, models, pools, lock, control, retry=False)
+                    finally:
+                        local.close()
+                except Exception:
+                    aborted.set()
+                    raise
+                finally:
+                    GENERATION_SLOTS.release()
 
-        threads = [threading.Thread(target=worker, args=(model,), daemon=True) for model in workers]
-        for thread in threads:
-            thread.start()
-        for thread in threads:
-            thread.join()
+        with ThreadPoolExecutor(max_workers=len(workers)) as executor:
+            list(executor.map(worker, workers))
         total, done, failed = refresh_job_counts(conn, job_id)
         pending = conn.execute(
             "SELECT COUNT(*) FROM clean_items WHERE job_id=? AND status='pending'",
@@ -1373,11 +1331,8 @@ def run_generation_job(job_id: int) -> None:
 
 def process_batch(conn: Connection, job: dict, batch: list[dict], kind: str, model: dict, models: list[dict], pools, lock, control: dict, retry: bool) -> None:
     started = now_text()
-    for task in batch:
-        conn.execute(
-            "UPDATE clean_items SET started_at=? WHERE id=?",
-            (started, task["item_id"]),
-        )
+    conn.execute("UPDATE clean_items SET started_at=? WHERE id=ANY(?)",
+                 (started, [item["item_id"] for item in batch]))
     conn.commit()
     system_prompt = prompt_for_task(job, kind)
     max_tokens = int(job["max_tokens"] or 10240)
@@ -1418,7 +1373,6 @@ def process_batch(conn: Connection, job: dict, batch: list[dict], kind: str, mod
                 missing = True
             failed.append((task, reason))
             save_attempt(conn, job["id"], task["item_id"], model, "batch", "fail", reason, raw, meta)
-    refresh_job_counts(conn, job["id"])
     conn.commit()
     if missing:
         control.setdefault("issues", 0)
@@ -1460,10 +1414,9 @@ def retry_failed_tasks(conn: Connection, job: dict, tasks: list[dict], model: di
                 success = True
                 break
         if not success:
+            mark_item(conn, task["item_id"], "fail", current, reason, attempts=max_retries + 1)
+            conn.commit()
             with lock:
-                mark_item(conn, task["item_id"], "fail", current, reason, attempts=max_retries + 1)
-                refresh_job_counts(conn, job["id"])
-                conn.commit()
                 push_recent(
                     control,
                     {
@@ -1577,7 +1530,9 @@ def job_payload(conn: Connection, job: dict) -> dict:
     item["prompt_count"] = int((counts or {}).get("prompt_count") or 0)
     item["response_count"] = int((counts or {}).get("response_count") or 0)
     item["pair_count"] = int((counts or {}).get("pair_count") or 0)
-    repair_item_durations(conn, int(item["id"]))
+    # Repair legacy timing only on explicit detail reads, never on live polls.
+    if item["status"] not in ("queued", "running", "pausing"):
+        repair_item_durations(conn, int(item["id"]))
     timing = conn.execute(
         """SELECT
                   AVG(CASE WHEN status='ok' THEN duration_ms END) AS ok_avg_ms,
@@ -1603,7 +1558,24 @@ def job_payload(conn: Connection, job: dict) -> dict:
     return item
 
 
-def list_generation_jobs(conn: Connection) -> list[dict]:
+def list_generation_jobs(conn: Connection, summary=False) -> list[dict]:
+    if summary:
+        rows = conn.execute("""SELECT j.id,j.dataset_id,d.name dataset_name,j.name,j.status,
+                   j.total,j.done,j.failed,j.gen_mode,j.only_kind,j.schedule_mode,j.augment_dimension,
+                   j.workers_per_model,j.max_concurrency,j.batch_size,j.max_retries,j.retry_switch_model,
+                   j.temperature,j.max_tokens,j.enable_thinking,
+                   j.augment_label,j.augment_count,j.created_at,j.started_at,j.finished_at,
+                   j.model_snapshot_json,j.model_ids_json,j.note
+                   FROM clean_jobs j LEFT JOIN datasets d ON d.id=j.dataset_id ORDER BY j.id DESC""").fetchall()
+        for row in rows:
+            row["model_ids"] = parse_model_ids(row.pop("model_ids_json"))
+            try:
+                models = json.loads(row.pop("model_snapshot_json") or "[]")
+            except json.JSONDecodeError:
+                models = []
+            row["model_names"] = " + ".join(m.get("name") or str(m.get("id")) for m in models)
+            row["fail_count"] = row["failed"]
+        return rows
     rows = conn.execute("SELECT * FROM clean_jobs ORDER BY id DESC").fetchall()
     return [job_payload(conn, dict(row)) for row in rows]
 

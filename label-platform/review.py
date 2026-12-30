@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import hashlib
+import versions
 import json
-from collections import defaultdict
+
 
 from generate import create_generation_job, is_bad_text, looks_copied, norm
 from clean import (
@@ -109,46 +110,35 @@ def invalidate_publish_audit(conn: Connection, dataset_id: int) -> None:
 
 
 def count_original_findings(conn: Connection, dataset_id: int) -> dict:
-    records = [dict(row) for row in conn.execute("SELECT id, sample_key, prompt, response FROM clean_records WHERE dataset_id=? ORDER BY id", (dataset_id,)).fetchall()]
+    from clean import dataset_pages
+
     counts = {key: 0 for key in FINDING_TEXT}
-    prompt_map: dict[str, list[dict]] = defaultdict(list)
-    response_map: dict[str, list[dict]] = defaultdict(list)
-    total = 0
-    for record in records:
-        prompt = record.get("prompt") or ""
-        response = record.get("response") or ""
-        prompt_blank = not prompt.strip()
-        response_blank = not response.strip()
-        found = []
-        if prompt_blank and response_blank:
-            found.append("blank")
-        elif prompt_blank or response_blank:
-            found.append("blank")
-        for text in (prompt, response):
-            issue = inspect_side_finding(text)
-            if issue and issue[0] != "blank":
-                found.append(issue[0])
-        if prompt.strip() and response.strip() and looks_copied(prompt, response):
-            found.append("copied_pair")
-        if prompt.strip() and norm(prompt):
-            prompt_map[norm(prompt)].append(record)
-        if response.strip() and norm(response):
-            response_map[norm(response)].append(record)
-        for key in found:
-            counts[key] = counts.get(key, 0) + 1
-            total += 1
-    for group in prompt_map.values():
-        if len(group) > 1:
-            counts["dup_prompt"] += len(group) - 1
-            total += len(group) - 1
-    for group in response_map.values():
-        if len(group) > 1:
-            counts["dup_response"] += len(group) - 1
-            total += len(group) - 1
-    for key in set(prompt_map) & set(response_map):
-        counts["cross_role"] += 1
-        total += 1
-    counts["total"] = total
+    conn.execute("""CREATE TEMP TABLE original_sides(
+        p text COLLATE "C", r text COLLATE "C") ON COMMIT DROP""")
+    for page in dataset_pages(conn,"clean_records","prompt,response",dataset_id):
+        sides = []
+        for record in page:
+            prompt, response = record["prompt"], record["response"]
+            if not prompt.strip() or not response.strip():
+                counts["blank"] += 1
+            for text in (prompt, response):
+                issue = inspect_side_finding(text)
+                if issue and issue[0] != "blank":
+                    counts[issue[0]] += 1
+            if prompt.strip() and response.strip() and looks_copied(prompt,response):
+                counts["copied_pair"] += 1
+            sides.append((norm(prompt),norm(response)))
+        conn.insert_many("INSERT INTO original_sides VALUES (?, ?)",sides)
+    conn.execute("ANALYZE original_sides")
+    counts.update(conn.execute("""
+        WITH prompts AS (SELECT p AS k,count(*) n FROM original_sides WHERE p<>'' GROUP BY p),
+             responses AS (SELECT r AS k,count(*) n FROM original_sides WHERE r<>'' GROUP BY r)
+        SELECT coalesce(sum(a.n-1),0)::bigint dup_prompt,
+               coalesce(sum(b.n-1),0)::bigint dup_response,
+               count(*) FILTER(WHERE a.n IS NOT NULL AND b.n IS NOT NULL) cross_role
+        FROM prompts a FULL JOIN responses b USING(k)""").fetchone())
+    conn.execute("DROP TABLE pg_temp.original_sides")
+    counts["total"] = sum(counts.values())
     return counts
 
 
@@ -251,6 +241,98 @@ def merge_audit_into_scan(conn: Connection, dataset_id: int, audit: dict) -> dic
     return scan
 
 
+def stage_audit(conn, dataset_id, progress):
+    """Keep only one page of source and generated texts in the worker."""
+    from clean import dataset_pages, set_progress
+
+    conn.execute("""CREATE TEMP TABLE audit_rows (
+        id integer PRIMARY KEY, sample_key text, prompt text, response text,
+        p text COLLATE "C", r text COLLATE "C", digest text
+    ) ON COMMIT DROP""")
+    conn.execute("""CREATE TEMP TABLE audit_issues (
+        record_id integer, finding_type text, side text, detail text, issue_order bigserial
+    ) ON COMMIT DROP""")
+    condition = f"AND COALESCE(review_status,'') NOT IN {DROPPED_SQL}"
+    total = conn.execute("SELECT count(*) FROM clean_records WHERE dataset_id=? "+condition,
+                         (dataset_id,)).fetchone()[0]
+    processed = incomplete = failed = 0
+    set_progress(progress, "audit", 0, total)
+    for page in dataset_pages(conn, "clean_records",
+            "sample_key,prompt,response,final_prompt,final_response,review_status", dataset_id, condition):
+        items = {row["record_id"]: row for row in conn.execute("""
+            SELECT DISTINCT ON (record_id) record_id,kind,status,error,prompt_text,response_text
+            FROM clean_items WHERE dataset_id=? AND record_id=ANY(?)
+            ORDER BY record_id,id DESC""", (dataset_id,[row["id"] for row in page])).fetchall()}
+        texts, issues = [], []
+        for record in page:
+            rid = record["id"]
+            item = items.get(rid)
+            prompt, response = effective_text(record, item)
+            texts.append((rid,record["sample_key"] or "",prompt,response,
+                          norm(prompt),norm(response),text_hash(prompt,response)))
+            if item and item["status"] == "fail":
+                failed += 1
+                issues.append((rid,"generated_fail",item["kind"] or "",item["error"] or "生成失败"))
+            left, right = prompt.strip(), response.strip()
+            if not left or not right:
+                incomplete += 1
+                if not left and not right:
+                    issues.append((rid,"blank","pair","输入和输出都为空"))
+                elif not left:
+                    issues.append((rid,"blank","prompt","输入为空"))
+                else:
+                    issues.append((rid,"blank","response","输出为空"))
+            for side, text in (("prompt", prompt), ("response", response)):
+                issue = inspect_side_finding(text)
+                if issue and issue[0] != "blank":
+                    issues.append((rid,issue[0],side,issue[1]))
+            if left and right and looks_copied(prompt,response):
+                issues.append((rid,"copied_pair","pair","输入和输出高度相似"))
+        conn.insert_many("INSERT INTO audit_rows VALUES (?, ?, ?, ?, ?, ?, ?)", texts)
+        if issues:
+            conn.insert_many("INSERT INTO audit_issues VALUES (?, ?, ?, ?)", issues)
+        processed += len(page)
+        set_progress(progress, "audit", processed, total)
+    return incomplete, failed
+
+
+def finish_audit_findings(conn, dataset_id, stamp):
+    # Full normalized strings, not prefixes. Sorts may spill to PostgreSQL temp files.
+    conn.execute("ANALYZE audit_rows")
+    conn.execute("""INSERT INTO audit_issues
+        WITH ranked AS (
+            SELECT id,p,r,min(id) OVER (PARTITION BY p,r) AS pair_id,
+                   min(id) OVER (PARTITION BY p) AS prompt_id,
+                   min(id) OVER (PARTITION BY r) AS response_id
+            FROM audit_rows
+        )
+        SELECT t.id,x.kind,x.side,'与 '||coalesce(nullif(first_row.sample_key,''),first_row.id::text)||x.reason
+        FROM ranked t CROSS JOIN LATERAL (VALUES
+          ('dup_pair','pair',pair_id,' 问答都相同',p<>'' AND r<>''),
+          ('dup_prompt','prompt',prompt_id,' 重复',p<>'' AND (r='' OR pair_id=id)),
+          ('dup_response','response',response_id,' 重复',r<>'' AND (p='' OR pair_id=id))
+        ) x(kind,side,first_id,reason,eligible)
+        JOIN audit_rows first_row ON first_row.id=x.first_id
+        WHERE x.eligible AND t.id<>x.first_id""")
+    conn.execute("""INSERT INTO audit_issues
+        SELECT min(id),'cross_role','pair','同一文本同时出现在输入和输出中'
+        FROM audit_rows WHERE p<>'' AND p IN (SELECT r FROM audit_rows WHERE r<>'') GROUP BY p""")
+    conn.execute("""CREATE TEMP TABLE audit_kept ON COMMIT DROP AS
+        SELECT DISTINCT record_id,finding_type,side,text_hash FROM quality_findings
+        WHERE dataset_id=? AND status='kept'""", (dataset_id,))
+    conn.execute("DELETE FROM quality_findings WHERE dataset_id=?", (dataset_id,))
+    conn.execute("""INSERT INTO quality_findings
+        (dataset_id,record_id,sample_key,finding_type,side,detail,status,text_hash,created_at)
+        SELECT ?,i.record_id,t.sample_key,i.finding_type,i.side,i.detail,
+               CASE WHEN k.record_id IS NULL THEN 'open' ELSE 'kept' END,t.digest,?
+        FROM audit_issues i JOIN audit_rows t ON t.id=i.record_id
+        LEFT JOIN audit_kept k ON k.record_id=i.record_id AND k.finding_type=i.finding_type
+          AND k.side=i.side AND k.text_hash=t.digest ORDER BY i.issue_order""", (dataset_id,stamp))
+    return {row["finding_type"]:row["n"] for row in conn.execute("""
+        SELECT finding_type,count(*) n FROM quality_findings
+        WHERE dataset_id=? AND status='open' GROUP BY finding_type""", (dataset_id,)).fetchall()}
+
+
 def run_quality_audit(
     conn: Connection,
     dataset_id: int,
@@ -286,119 +368,8 @@ def run_quality_audit(
                 "counts": {key: int(scan.get(key) or 0) for key in FINDING_TEXT},
                 "scan": scan,
             }
-    if progress is not None:
-        progress["phase"] = "audit"
-        progress["processed"] = 0
-        progress["total"] = 0
-    records = [
-        dict(row)
-        for row in conn.execute(
-            f"SELECT * FROM clean_records WHERE dataset_id=? AND COALESCE(review_status,'') NOT IN {DROPPED_SQL} ORDER BY id",
-            (dataset_id,),
-        ).fetchall()
-    ]
-    items = latest_items(conn, dataset_id)
-    kept = {
-        (int(row["record_id"]), row["finding_type"], row["side"], row["text_hash"])
-        for row in conn.execute(
-            "SELECT record_id, finding_type, side, text_hash FROM quality_findings WHERE dataset_id=? AND status='kept'",
-            (dataset_id,),
-        ).fetchall()
-    }
-    conn.execute("DELETE FROM quality_findings WHERE dataset_id=?", (dataset_id,))
-    texts: dict[int, tuple[str, str]] = {}
-    pair_map: dict[tuple[str, str], list[dict]] = defaultdict(list)
-    prompt_map: dict[str, list[dict]] = defaultdict(list)
-    response_map: dict[str, list[dict]] = defaultdict(list)
-    findings = []
-    pending_review = 0
-    failed_generation = 0
-    incomplete = 0
-    total_rows = len(records)
-    if progress is not None:
-        progress["phase"] = "audit"
-        progress["processed"] = 0
-        progress["total"] = total_rows
-    for index, record in enumerate(records, start=1):
-        item = items.get(int(record["id"]))
-        prompt, response = effective_text(record, item)
-        texts[int(record["id"])] = (prompt, response)
-        if not prompt.strip() or not response.strip():
-            incomplete += 1
-        if item and item.get("status") == "fail":
-            failed_generation += 1
-            findings.append((record, "generated_fail", item.get("kind") or "", item.get("error") or "生成失败"))
-        prompt_blank = not prompt.strip()
-        response_blank = not response.strip()
-        if prompt_blank and response_blank:
-            findings.append((record, "blank", "pair", "输入和输出都为空"))
-        elif prompt_blank:
-            findings.append((record, "blank", "prompt", "输入为空"))
-        elif response_blank:
-            findings.append((record, "blank", "response", "输出为空"))
-        for side, text in (("prompt", prompt), ("response", response)):
-            issue = inspect_side_finding(text)
-            if not issue or issue[0] == "blank":
-                continue
-            findings.append((record, issue[0], side, issue[1]))
-        if prompt.strip() and response.strip() and looks_copied(prompt, response):
-            findings.append((record, "copied_pair", "pair", "输入和输出高度相似"))
-        if prompt.strip() and norm(prompt):
-            prompt_map[norm(prompt)].append(record)
-        if response.strip() and norm(response):
-            response_map[norm(response)].append(record)
-        if norm(prompt) and norm(response):
-            pair_map[(norm(prompt), norm(response))].append(record)
-        if progress is not None and (index == total_rows or index % 2000 == 0):
-            progress["phase"] = "audit"
-            progress["processed"] = index
-            progress["total"] = total_rows
-    same_pair = set()
-    for group in pair_map.values():
-        if len(group) > 1:
-            first = group[0]["sample_key"] or str(group[0]["id"])
-            for record in group[1:]:
-                same_pair.add(record["id"])
-                findings.append((record, "dup_pair", "pair", f"与 {first} 问答都相同"))
-    for key, group in prompt_map.items():
-        if len(group) > 1:
-            first = group[0]["sample_key"] or str(group[0]["id"])
-            for record in group[1:]:
-                if record["id"] in same_pair:
-                    continue
-                findings.append((record, "dup_prompt", "prompt", f"与 {first} 重复"))
-    for key, group in response_map.items():
-        if len(group) > 1:
-            first = group[0]["sample_key"] or str(group[0]["id"])
-            for record in group[1:]:
-                if record["id"] in same_pair:
-                    continue
-                findings.append((record, "dup_response", "response", f"与 {first} 重复"))
-    for key in set(prompt_map) & set(response_map):
-        record = prompt_map[key][0]
-        findings.append((record, "cross_role", "pair", "同一文本同时出现在输入和输出中"))
-    stamp = now_text or now_fallback(conn)
-    batch = []
-    counts = defaultdict(int)
-    for record, finding_type, side, detail in findings:
-        digest = text_hash(*texts[int(record["id"])])
-        status = "kept" if (int(record["id"]), finding_type, side, digest) in kept else "open"
-        if status == "open":
-            counts[finding_type] += 1
-        batch.append((dataset_id, record["id"], record.get("sample_key") or "", finding_type, side, detail, status, digest, stamp))
-        if len(batch) >= 500:
-            conn.executemany(
-                """INSERT INTO quality_findings(dataset_id, record_id, sample_key, finding_type, side, detail, status, text_hash, created_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                batch,
-            )
-            batch = []
-    if batch:
-        conn.executemany(
-            """INSERT INTO quality_findings(dataset_id, record_id, sample_key, finding_type, side, detail, status, text_hash, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            batch,
-        )
+    incomplete, failed_generation = stage_audit(conn, dataset_id, progress)
+    counts = finish_audit_findings(conn, dataset_id, now_text or now_fallback(conn))
     pending_generation = conn.execute(
         "SELECT COUNT(*) FROM clean_items WHERE dataset_id=? AND status='pending'",
         (dataset_id,),
@@ -406,18 +377,11 @@ def run_quality_audit(
     open_findings = sum(counts.values())
     audit_passed = open_findings == 0 and incomplete == 0 and int(pending_generation or 0) == 0
     if audit_passed:
-        updates = []
-        for record in records:
-            item = items.get(int(record["id"]))
-            prompt, response = effective_text(record, item)
-            updates.append((prompt, response, record["id"]))
-        if updates:
-            conn.executemany(
-                """UPDATE clean_records SET final_prompt=?, final_response=?,
-                       review_status=CASE WHEN review_status='edited' THEN 'edited' ELSE 'approved' END
-                   WHERE id=?""",
-                updates,
-            )
+        conn.execute("""UPDATE clean_records r SET final_prompt=t.prompt, final_response=t.response,
+            review_status=CASE WHEN r.review_status='edited' THEN 'edited' ELSE 'approved' END
+            FROM audit_rows t WHERE t.id=r.id AND (r.final_prompt IS DISTINCT FROM t.prompt
+              OR r.final_response IS DISTINCT FROM t.response OR r.review_status NOT IN ('approved','edited'))""")
+    conn.execute("DROP TABLE pg_temp.audit_rows, pg_temp.audit_issues, pg_temp.audit_kept")
     current = conn.execute("SELECT clean_status FROM datasets WHERE id=?", (dataset_id,)).fetchone()
     if current and (current.get("clean_status") or "") in ("scanned", "generating"):
         conn.execute("UPDATE datasets SET clean_status='reviewing' WHERE id=?", (dataset_id,))
@@ -436,7 +400,8 @@ def run_quality_audit(
 
     invalidate_dataset_cache(conn, dataset_id)
     conn.commit()
-    schedule_compare(dataset_id)
+    if isinstance(conn, Connection):
+        schedule_compare(dataset_id)
     return result
 
 
@@ -640,7 +605,8 @@ def apply_review(conn: Connection, record_id: int, action: str, prompt: str = ""
     if not record:
         raise ValueError("清洗记录不存在")
     record = dict(record)
-    item = latest_items(conn, int(record["dataset_id"])).get(record_id)
+    item = conn.execute("""SELECT * FROM clean_items WHERE dataset_id=? AND record_id=?
+                           ORDER BY id DESC LIMIT 1""",(record["dataset_id"],record_id)).fetchone()
     if action == "approve":
         final_prompt, final_response = effective_text(record, item)
         if not final_prompt.strip() or not final_response.strip():
@@ -726,7 +692,7 @@ def publishable_rows(conn: Connection, dataset_id: int) -> tuple[list[dict], dic
 
 def publish_preview(conn: Connection, dataset_id: int) -> dict:
     dataset = conn.execute(
-        "SELECT * FROM datasets WHERE id=? AND deleted_at='' AND origin='clean'",
+        "SELECT *, xmin::text AS version FROM datasets WHERE id=? AND deleted_at='' AND origin='clean'",
         (dataset_id,),
     ).fetchone()
     if not dataset:
@@ -806,8 +772,9 @@ def publish_preview(conn: Connection, dataset_id: int) -> dict:
     stats["finding_progress"] = finding_progress(conn, dataset_id)
     if dataset_cache_ready(conn, dataset_id):
         conn.execute(
-            "UPDATE datasets SET preview_json=? WHERE id=?",
-            (json.dumps(stats, ensure_ascii=False), dataset_id),
+            """UPDATE datasets SET preview_json=? WHERE id IN
+            (SELECT id FROM datasets WHERE id=? AND xmin::text=? FOR UPDATE SKIP LOCKED)""",
+            (json.dumps(stats, ensure_ascii=False), dataset_id, dataset["version"] if dataset else None),
         )
         conn.commit()
     return stats
@@ -1217,8 +1184,10 @@ def publish_dataset(conn: Connection, dataset_id: int, now_text: str, progress: 
     from clean import invalidate_dataset_cache, schedule_compare
 
     invalidate_dataset_cache(conn, dataset_id)
+    preview["version"] = versions.save_version(conn, dataset_id, "审核发布")
     conn.commit()
-    schedule_compare(dataset_id)
+    if isinstance(conn, Connection):
+        schedule_compare(dataset_id)
     preview["published"] = published
     preview["removed"] = removed
     preview["clean_status"] = "published"
@@ -1251,7 +1220,8 @@ def prepare_repair(conn: Connection, record_id: int, kind: str) -> None:
     record = conn.execute("SELECT * FROM clean_records WHERE id=?", (record_id,)).fetchone()
     if not record:
         raise ValueError("清洗记录不存在")
-    item = latest_items(conn, int(record["dataset_id"])).get(record_id)
+    item = conn.execute("""SELECT * FROM clean_items WHERE dataset_id=? AND record_id=?
+                           ORDER BY id DESC LIMIT 1""",(record["dataset_id"],record_id)).fetchone()
     if item and item.get("status") in ("ok", "fail", "pending"):
         conn.execute("UPDATE clean_items SET status='superseded' WHERE id=?", (item["id"],))
     conn.execute(
@@ -1429,7 +1399,7 @@ def clean_compare(conn: Connection, dataset_id: int) -> dict:
     ).fetchone()
     if not dataset:
         raise ValueError("清洗数据集不存在")
-    saved = conn.execute("SELECT compare_json FROM datasets WHERE id=?", (dataset_id,)).fetchone()
+    saved = conn.execute("SELECT compare_json, xmin::text AS version FROM datasets WHERE id=?", (dataset_id,)).fetchone()
     if saved and (saved.get("compare_json") or ""):
         try:
             payload = json.loads(saved["compare_json"])
@@ -1451,9 +1421,6 @@ def clean_compare(conn: Connection, dataset_id: int) -> dict:
         int(stamp_row["max_item_id"] or 0),
         dataset.get("scanned_at") or "",
     )
-    cached = COMPARE_CACHE.get(dataset_id)
-    if cached and cached.get("stamp") == stamp:
-        return cached["data"]
     after_prompt = """CASE
         WHEN COALESCE(r.review_status,'') IN ('approved', 'edited') THEN COALESCE(NULLIF(r.final_prompt,''), r.prompt, '')
         WHEN i.status='ok' AND COALESCE(r.review_status,'')!='rejected' AND i.kind IN ('prompt', 'pair') THEN COALESCE(NULLIF(i.prompt_text,''), r.prompt, '')
@@ -1596,8 +1563,9 @@ def clean_compare(conn: Connection, dataset_id: int) -> dict:
     }
     COMPARE_CACHE[dataset_id] = {"stamp": stamp, "data": data}
     conn.execute(
-        "UPDATE datasets SET compare_json=? WHERE id=?",
-        (json.dumps({"stamp": list(stamp), "data": data}, ensure_ascii=False), dataset_id),
+        """UPDATE datasets SET compare_json=? WHERE id IN
+            (SELECT id FROM datasets WHERE id=? AND xmin::text=? FOR UPDATE SKIP LOCKED)""",
+        (json.dumps({"stamp": list(stamp), "data": data}, ensure_ascii=False), dataset_id, saved["version"] if saved else None),
     )
     conn.commit()
     return data
