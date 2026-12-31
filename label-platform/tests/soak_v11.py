@@ -3,10 +3,11 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
-import math
+from latency_histogram import Timings
 import os
 import random
 import resource
+import shutil
 import threading
 import time
 from unittest.mock import patch
@@ -21,30 +22,33 @@ case = fixture.case
 clock = time.monotonic
 USERS = int(os.getenv("SOAK_USERS","24"))
 SECONDS = int(os.getenv("SOAK_SECONDS","600"))
+STEP = int(os.getenv("SOAK_STEP_SECONDS", "0"))
+if STEP and not (0 < STEP < SECONDS and USERS > 64):
+    raise ValueError("阶梯负载需要超过 64 个客户端，且第一阶段短于总时长")
 PATHS = ("overview?view=dashboard","samples?view=page","datasets","jobs?view=progress",
          "clean/jobs?view=summary","operations?view=live","clean/datasets?view=summary",
          "samples?view=page&before_id="+str(fixture.N//5))
 LONG = SECONDS >= 300
 if LONG:
     PATHS += ("samples?view=page&dataset_id=1&q=question",)
-events = []
-waits = []
+routes = {path: Timings() for path in PATHS}
+stages = {users: Timings() for users in ([64,USERS] if STEP else [USERS])}
+window = Timings()
+total = Timings()
+waits = Timings()
 errors = Counter()
+shared = Counter()
 lock = threading.Lock()
-
-
-def stats(values):
-    if not values:
-        return []
-    ordered = sorted(values)
-    return [len(values),*[round(ordered[math.ceil(q*len(values))-1],1) for q in (.5,.95,.99,.999,1)],
-            sum(x>250 for x in values),sum(x>500 for x in values)]
 
 
 def client(uid, gate):
     rng = random.Random(uid)
     gate.wait()
+    if STEP and uid >= 64:
+        time.sleep(max(0, deadline-SECONDS+STEP-clock()))
     burst = deadline-SECONDS+30
+    if STEP and uid >= 64:
+        burst += (STEP//30)*30
     seq = uid
     while clock() < deadline:
         path = PATHS[seq % len(PATHS)]
@@ -69,9 +73,13 @@ def client(uid, gate):
         finally:
             connection.close()
         elapsed = (clock()-start)*1000
-        events.append((start,path,elapsed))
-        if elapsed > 250:
-            with lock:
+        stage = 64 if STEP and start < deadline-SECONDS+STEP else USERS
+        with lock:
+            if timing and timing.startswith("shared;"):
+                shared[path] += 1
+            for hist in (window, total, stages[stage], routes[path]):
+                hist.add(elapsed)
+            if elapsed > 250:
                 print("slow",round(start-deadline+SECONDS,1),path,round(elapsed,1),timing,flush=True)
         seq += 1
         delay = rng.uniform(.25,.65)
@@ -82,7 +90,7 @@ def client(uid, gate):
 
 
 def load(repeat):
-    global deadline
+    global deadline, window
     gate = threading.Barrier(USERS+1)
     original = db.POOL.getconn
     def instrument(*args,**kwargs):
@@ -90,31 +98,37 @@ def load(repeat):
         try:
             return original(*args,**kwargs)
         finally:
-            waits.append((clock()-start)*1000)
+            elapsed = (clock()-start)*1000
+            with lock:
+                waits.add(elapsed)
     with patch.object(db.POOL,"getconn",instrument), ThreadPoolExecutor(USERS) as pool:
         futures = [pool.submit(client,i,gate) for i in range(USERS)]
         start = clock()
         deadline = start+SECONDS
         gate.wait()
         print("mixed started",case.http.server_port,flush=True)
-        last = 0
         next_wave = 240
-        while clock()<deadline:
-            time.sleep(min(60,max(0,deadline-clock())))
-            end = len(events)
-            print("window",round(clock()-start),stats([x[2] for x in events[last:end]]),
-                  "rss MiB",round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1),
-                  "errors",dict(errors),flush=True)
-            last = end
-            if LONG and clock()-start >= next_wave and deadline-clock()>60:
+        for tick in range(60, SECONDS+60, 60):
+            time.sleep(max(0,min(start+tick,deadline)-clock()))
+            if tick >= SECONDS:
+                for future in futures:
+                    future.result()
+            with lock:
+                completed, window = window, Timings()
+                print("window",min(tick,SECONDS),completed.stats(),
+                      "rss MiB",round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,1),
+                      "errors",dict(errors),flush=True)
+            if LONG and tick >= next_wave and deadline-clock()>60:
                 repeat()
                 next_wave += 180
-        for future in futures:
-            future.result()
+    if STEP:
+        for stage,hist in stages.items():
+            print("stage",stage,hist.stats(),flush=True)
+    print("shared responses",sum(shared.values()),dict(shared),flush=True)
     print("n p50 p95 p99 p99.9 max over250 over500 ms",flush=True)
     for path in PATHS:
-        print(path,stats([ms for _,p,ms in events if p==path]),flush=True)
-    print("all",stats([ms for _,_,ms in events]),"getconn",stats(waits),"errors",dict(errors),flush=True)
+        print(path,routes[path].stats(),flush=True)
+    print("all",total.stats(),"getconn",waits.stats(),"errors",dict(errors),flush=True)
 
 
 def run():
@@ -147,6 +161,9 @@ def run():
             if not worker.done():
                 return
             worker.result()
+            if shutil.disk_usage(__file__).free < 20 * 1024**3:
+                print("skipping additional import: low disk",flush=True)
+                return
             fixture.upload(100000)
             fixture.data_worker.enqueue(case.conn,"scan","scan",2,rejected=0)
             waves.append(100000)
@@ -161,7 +178,9 @@ def run():
     assert case.sql("SELECT count(*) FROM data_tasks WHERE status='done'").fetchone()[0]==2*(1+len(waves))
     assert case.sql("SELECT count(*) FROM clean_items WHERE status='ok' AND attempts=1").fetchone()[0]==2400
     assert case.sql("SELECT count(*) FROM results WHERE job_id=? AND status='ok'",(job,)).fetchone()[0]==1200
-    assert case.request("samples?limit=1")["total"]==2*fixture.N+31200+sum(waves)
+    visible = case.request("samples?limit=1")["total"]
+    assert visible==2*fixture.N+31200+sum(waves)
+    print("visible samples",visible,"additional waves",len(waves),flush=True)
     if LONG:
         assert case.request("operations?view=live")["usage"][0]["calls"]==200000
     assert not errors,errors

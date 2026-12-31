@@ -43,6 +43,48 @@ class LatencyTests(DatabaseCase):
             self.conn.rollback()
             reader.close()
 
+    def test_parallel_reads_share_only_while_pending(self):
+        started, release = threading.Event(), threading.Event()
+
+        def block(conn, http):
+            started.set()
+            self.assertTrue(release.wait(5))
+            return {"shared": True}
+
+        path = "overview?view=dashboard"
+        with patch.object(server, "dashboard", side_effect=block) as load:
+            with ThreadPoolExecutor(8) as pool:
+                clients = [pool.submit(self.request, path) for _ in range(8)]
+                try:
+                    self.assertTrue(started.wait(2))
+                    time.sleep(.15)
+                    self.assertEqual(load.call_count, 1)
+                    self.assertEqual(self.request("samples?view=page")["total"], 1)
+                finally:
+                    release.set()
+                self.assertTrue(all(f.result() == {"shared": True} for f in clients))
+            self.assertEqual(load.call_count, 1)
+            self.request(path)
+            self.assertEqual(load.call_count, 2)
+            self.assertFalse(self.http.pending_reads)
+
+    def test_saturated_request_pool_does_not_queue_interactive_read(self):
+        slots = self.http.request_slots
+        held = 0
+        try:
+            while slots.acquire(blocking=False):
+                held += 1
+            self.assertEqual(self.request("samples?view=page")["total"],1)
+        finally:
+            for _ in range(held):
+                slots.release()
+
+    def test_interrupted_read_clears_pending(self):
+        with patch.object(server,"connect",side_effect=TimeoutError()):
+            self.request("samples?view=page",status=503)
+        self.assertFalse(self.http.pending_reads)
+        self.assertEqual(self.request("samples?view=page")["total"],1)
+
     def test_usage_does_not_block_status(self):
         started, release = threading.Event(), threading.Event()
         self.job(models=(1,))
@@ -94,6 +136,33 @@ class LatencyTests(DatabaseCase):
             self.conn.commit()
             self.request("clean/datasets?view=summary")
             self.assertEqual(load.call_count,2)
+
+    def test_clean_summary_can_serve_unchanged_snapshot_during_refresh(self):
+        path = "clean/datasets?view=summary"
+        self.sql("UPDATE datasets SET origin='clean' WHERE id=2")
+        self.conn.commit()
+        started, release = threading.Event(), threading.Event()
+
+        def refresh(conn):
+            started.set()
+            release.wait(5)
+            return [{"id":2, "remaining":3}]
+
+        with patch.object(server,"list_clean_datasets",return_value=[{"id":2, "remaining":4}]):
+            self.request(path)
+        _, versions, rows = self.http.clean_list_cache
+        self.http.clean_list_cache = time.monotonic()-4, versions, rows
+        with patch.object(server,"list_clean_datasets", side_effect=refresh):
+            with ThreadPoolExecutor(2) as clients:
+                leader = clients.submit(self.request,path)
+                try:
+                    self.assertTrue(started.wait(2))
+                    follower = clients.submit(self.request,path)
+                    self.assertEqual(follower.result(timeout=1),rows)
+                finally:
+                    release.set()
+                self.assertEqual(leader.result()[0]["remaining"],3)
+        self.assertEqual(self.request(path)[0]["remaining"],3)
 
     def test_pool_timeout_and_timing(self):
         with patch.object(server,"connect",side_effect=TimeoutError()):

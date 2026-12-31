@@ -4305,19 +4305,19 @@ async function render() {
   paintSection();
   try {
     if (state.page === "overview") await renderOverview(seq);
-    if (state.page === "cleanData") await renderCleanData(seq);
-    if (state.page === "cleanDataset") await renderCleanDataset(seq);
-    if (state.page === "cleanJobs") await renderCleanJobs(seq);
-    if (state.page === "cleanJob") await renderCleanJobDetail(seq);
-    if (state.page === "cleanReview") await renderCleanReview(seq);
-    if (state.page === "genPrompts") await renderGenPrompts(seq);
-    if (state.page === "models") await renderModels(seq);
-    if (state.page === "prompts") await renderPrompts(seq);
-    if (state.page === "labels") await renderLabels(seq);
-    if (state.page === "samples") await renderSamples(seq);
-    if (state.page === "jobs") await renderJobs(seq);
-    if (state.page === "eval") await renderEval(seq);
-    if (state.page === "operations") await renderOperations(seq);
+    else if (state.page === "cleanData") await renderCleanData(seq);
+    else if (state.page === "cleanDataset") await renderCleanDataset(seq);
+    else if (state.page === "cleanJobs") await renderCleanJobs(seq);
+    else if (state.page === "cleanJob") await renderCleanJobDetail(seq);
+    else if (state.page === "cleanReview") await renderCleanReview(seq);
+    else if (state.page === "genPrompts") await renderGenPrompts(seq);
+    else if (state.page === "models") await renderModels(seq);
+    else if (state.page === "prompts") await renderPrompts(seq);
+    else if (state.page === "labels") await renderLabels(seq);
+    else if (state.page === "samples") await renderSamples(seq);
+    else if (state.page === "jobs") await renderJobs(seq);
+    else if (state.page === "eval") await renderEval(seq);
+    else if (state.page === "operations") await renderOperations(seq);
   } catch (err) {
     if (seq === renderSeq) toast(err.message);
   } finally {

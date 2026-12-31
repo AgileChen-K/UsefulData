@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 
 from model_usage import request_json
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer as BaseHTTPServer
 from pathlib import Path
@@ -1007,7 +1007,15 @@ def send_json(handler: BaseHTTPRequestHandler, payload, status: int = 200) -> No
     if reading:
         handler.release_read()
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    if getattr(handler, "pending_read", None) is not None:
+        handler.publish_read((status, body))
+    send_json_body(handler, body, status, reading)
+
+
+def send_json_body(handler, body, status, reading=False, shared_ms=None):
     handler.send_response(status)
+    if shared_ms is not None:
+        handler.send_header("Server-Timing", f"shared;dur={shared_ms:.2f}")
     if reading:
         wait_ms = 1000*(handler.read_acquired-handler.read_start)
         work_ms = 1000*(time.monotonic()-handler.read_acquired)
@@ -1791,10 +1799,36 @@ def run_job(job_id: int, only_ids: set[int] | None = None, keep_ok: bool = False
 class ThreadingHTTPServer(BaseHTTPServer):
     # Parallel requests from multiple tabs should not overflow the default backlog of five.
     request_queue_size = 128
+    reusable_threads = 64
 
     def __init__(self, *args, **kwargs):
+        self.request_slots = threading.BoundedSemaphore(self.reusable_threads)
+        self.request_pool = ThreadPoolExecutor(self.reusable_threads, thread_name_prefix="http")
         self.clean_list_lock = threading.Lock()
+        self.pending_reads = {}
+        self.pending_lock = threading.Lock()
         super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # Avoid queuing interactive requests behind uploads or streaming downloads.
+        # At saturation preserve ThreadingHTTPServer's per-connection fallback.
+        if not self.request_slots.acquire(blocking=False):
+            return super().process_request(request, client_address)
+        try:
+            self.request_pool.submit(self._serve_connection, request, client_address)
+        except BaseException:
+            self.request_slots.release()
+            raise
+
+    def _serve_connection(self, request, client_address):
+        try:
+            self.process_request_thread(request, client_address)
+        finally:
+            self.request_slots.release()
+
+    def server_close(self):
+        super().server_close()
+        self.request_pool.shutdown(wait=False)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1819,6 +1853,12 @@ class Handler(BaseHTTPRequestHandler):
             conn, self.read_conn = self.read_conn, None
             conn.close()
 
+    def publish_read(self, result):
+        with self.server.pending_lock:
+            future = self.server.pending_reads.pop(self.path)
+            self.pending_read = None
+        future.set_result(result)
+
     def do_GET(self) -> None:
         parsed = urlparse(self.path)
         path = parsed.path
@@ -1838,6 +1878,34 @@ class Handler(BaseHTTPRequestHandler):
             ip = lan_ip()
             send_json(self, {"lan": f"{ip}:{PORT}" if ip else "", "protected": bool(ACCESS_PASSWORD)})
             return
+        # Only share concurrent, user-independent reads after authentication.
+        # The full URL includes all filters. Never retain completed responses.
+        view = query.get("view", [""])[0]
+        share = (path, view) in {
+            ("/api/overview", "dashboard"), ("/api/operations", "live"),
+            ("/api/jobs", "progress"), ("/api/clean/jobs", "progress"),
+            # clean/datasets has its own version-aware refresh lock and may
+            # return the previous snapshot while another request refreshes.
+            ("/api/clean/jobs", "summary"),
+            ("/api/samples", "page"), ("/api/samples", "count"), ("/api/datasets", ""),
+        }
+        if not share:
+            return self.read_api(path, query)
+        with self.server.pending_lock:
+            pending = self.server.pending_reads.get(self.path)
+            if pending is None:
+                self.pending_read = self.server.pending_reads[self.path] = Future()
+        if pending is not None:
+            started = time.monotonic()
+            status, body = pending.result()
+            return send_json_body(self, body, status, shared_ms=1000*(time.monotonic()-started))
+        try:
+            self.read_api(path, query)
+        finally:
+            if self.pending_read is not None:
+                self.publish_read((503, b'{"error":"read interrupted"}'))
+
+    def read_api(self, path, query):
         self.read_start = time.monotonic()
         try:
             self.read_conn = conn = connect()

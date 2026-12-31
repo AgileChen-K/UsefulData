@@ -7,6 +7,7 @@ seconds = int(os.getenv("SOAK_SECONDS","600"))
 users = int(os.getenv("SOAK_USERS","24"))
 browser.compose = ["docker","compose","exec","-T","-e","PYTHONPATH=tests:.","web"]
 cmd = browser.compose[:-1]+["-e",f"SOAK_USERS={users}","-e",f"SOAK_SECONDS={seconds}",
+                            "-e","SOAK_STEP_SECONDS="+os.getenv("SOAK_STEP_SECONDS","0"),
                             "web","python","-Bu","tests/soak_v11.py"]
 runner = subprocess.Popen(cmd,stdout=subprocess.PIPE,text=True)
 checks = 0

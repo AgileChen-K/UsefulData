@@ -26,16 +26,22 @@ def summarize(log, p99_limit=None, window_limit=None, browser_limit=None):
         raise ValueError("测试未完成或发生错误")
     windows,paths,frames = [],[],{}
     total = checks = None
-    rss = []
+    rss, stages, gaps, stalls = [], [], [], []
     for line in lines:
         if line.startswith("seed "):
             _,n,_,users,_,seconds = line.split()
         if line.startswith("browser checks "):
             checks = int(line.split()[-1])
+        if line.startswith("stage "):
+            _,users_in_stage,times = line.split(" ",2)
+            stages.append((users_in_stage+" 用户",ast.literal_eval(times)))
         if line.startswith("Firefox ms "):
             data = ast.literal_eval(line.removeprefix("Firefox ms "))
             if data.get("paging")!="ok":
                 raise ValueError("浏览器分页检查缺失")
+            if "maxFrameGap" in data:
+                gaps.append(data["maxFrameGap"])
+                stalls.append(data["frameGapsOver100"])
             for key,values in data.items():
                 if isinstance(values,list):
                     frames.setdefault(key,[]).extend(values)
@@ -55,14 +61,22 @@ def summarize(log, p99_limit=None, window_limit=None, browser_limit=None):
         if not checks or set(frames) != {"samples","cleanData","operations","overview"} or any(
                 len(values) != 12 * checks for values in frames.values()):
             raise ValueError("浏览器采样未完成")
+    if stages and (len(stages)!=2 or sum(row[0] for _,row in stages)!=total[0]):
+        raise ValueError("阶梯统计不完整")
+    if gaps and len(gaps)!=checks:
+        raise ValueError("帧间隔采样不完整")
     print(f"## {users} 个并发客户端，{seconds} 秒，{int(n):,} 条初始样本")
     print(f"\nHTTP 错误及断言失败为 0。采样窗口内 Web 测试进程最高 RSS 为 {max(rss)} MiB。")
+    if stages:
+        table("并发阶段",stages)
     table("接口", [("全部",total),*paths])
     table("每个采样窗口，按结束时间排列", windows)
     if frames:
         timings = [v for page in frames.values() for v in page]
         table("Firefox 切页",[("全部",percentiles(timings)),
                               *((k,percentiles(v)) for k,v in frames.items())])
+        if gaps:
+            print(f"\n在 {len(gaps)} 轮切页中，最长帧间隔 {max(gaps)} 毫秒，共 {sum(stalls)} 次帧间隔超过 100 毫秒。")
         if browser_limit is not None and percentiles(timings)[3] > browser_limit:
             raise SystemExit("Firefox 切页 P99 超过指定上限")
     if window_limit is not None and any(row[3] > window_limit for _,row in windows):

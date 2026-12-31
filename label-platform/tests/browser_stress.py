@@ -34,6 +34,15 @@ js = r"""<script>
   try {
     await ready("#o-import");
     const start=performance.now();
+    let previous=start, worst=0, stalls=0;
+    function frame(now) {
+      const gap=now-previous;
+      previous=now;
+      worst=Math.max(worst,gap);
+      if (gap>100) stalls++;
+      requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
     for(let i=0;i<12;i++){
       for(const [page, selector] of [["samples","#s-check"],["cleanData","#c-new"],["operations","#refresh-operations"],["overview","#o-import"]]){
         const t=performance.now();
@@ -43,6 +52,8 @@ js = r"""<script>
         (times[page]??=[]).push(Math.round(performance.now()-t));
       }
     }
+    times.maxFrameGap=Math.round(worst);
+    times.frameGapsOver100=stalls;
     times.duration=Math.round(performance.now()-start);
     setPage("samples");
     await ready("#s-next");

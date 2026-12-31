@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from summarize_soak import summarize
+from latency_histogram import Timings
 
 
 class SoakReportTests(unittest.TestCase):
@@ -22,6 +23,17 @@ class SoakReportTests(unittest.TestCase):
             "all [100, 1, 2, 75, 120, 120, 0, 0] getconn [] errors {}\n"
             "verified\n"
         )
+
+    def test_histogram_keeps_unrounded_thresholds(self):
+        data = Timings()
+        for sample in [1]*95 + [2,3,250.01,500.01,600]:
+            data.add(sample)
+        self.assertEqual(data.stats(), [100,1,1,500,600,600,3,2])
+
+    def test_incomplete_stages_rejected(self):
+        self.log.write_text(self.log.read_text()+"stage 64 [100, 1, 2, 75, 120, 120, 0, 0]\n")
+        with self.assertRaises(ValueError):
+            summarize(self.log)
 
     def test_api_only(self):
         with redirect_stdout(StringIO()):
